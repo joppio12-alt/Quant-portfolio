@@ -523,15 +523,10 @@ if __name__ == "__main__":
     backfill_days = (end - start).days + WARMUP_BUFFER_DAYS
 
     profile_config = dict(PROFILE_1_CONFIG)
-    profile_config["time_stop_trading_days"] = 20
-    profile_config["min_holding_days_for_trailing_stop"] = 5
-    profile_config["trailing_stop_atr_multiplier"] = 2.0
-    profile_config["trend_break_buffer_pct"] = -0.01  # new confirmed best -- sweep found this the standout vs 0.0 and more aggressive values
-
     data = load_backtest_data(end, backfill_days, profile_config=profile_config)
 
     result = replay(data, start, end, profile_config=profile_config, min_composite_score=0.0,
-                     apply_costs=True, rotation_score_margin=1.5)
+                     apply_costs=True, rotation_score_margin=ROTATION_SCORE_MARGIN)
     summary = summarize(result)
     print_report(summary)
     print_diagnostics(result, data)

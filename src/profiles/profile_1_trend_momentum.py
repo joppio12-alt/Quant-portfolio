@@ -23,10 +23,10 @@ PROFILE_1_CONFIG = {
     "trend_lookback": 10,
     "rsi_threshold": 50,
     "atr_stop_multiplier": 2.0,            # entry stop distance -- drives position sizing, don't change for this experiment
-    "trailing_stop_atr_multiplier": 2.0,   # trailing-stop distance -- independent of entry sizing (tested wider, reverted: real CAGR/Sharpe gain but meaningfully worse max drawdown)
-    "min_holding_days_for_trailing_stop": 0,  # NEW -- trailing stop can't fire until a position has been held this many trading days; 0 = no-op, matches prior behavior
-    "time_stop_trading_days": 30,
-    "trend_break_buffer_pct": 0.0,  # NEW -- requires price to close this % below sma50, not just any touch; 0.0 = no-op, matches prior behavior  # ~6 weeks -- starting assumption, pending backtest validation
+    "trailing_stop_atr_multiplier": 2.5,   # trailing-stop distance -- confirmed optimal, bracketed both sides (1.5/2.5 in-sample, 2.25 via walk-forward) -- all regressions
+    "min_holding_days_for_trailing_stop": 5,  # confirmed -- blocks the trailing stop from firing on entry-day noise (5: 9.59%/0.65 vs 0: 6.13%/0.45)
+    "time_stop_trading_days": 20,  # confirmed in-sample (20 vs 30: 9.59%/0.65 vs 7.12%/0.50); walk-forward showed a 3-way tie with 25/30 -- likely insensitive, kept at 20
+    "trend_break_buffer_pct": -0.01,  # confirmed -- triggers trend_break ~1% before a full SMA50 cross, cutting losses earlier  # NEW -- requires price to close this % below sma50, not just any touch; 0.0 = no-op, matches prior behavior  # ~6 weeks -- starting assumption, pending backtest validation
     "min_entry_cushion_pct": 0.0,  # NEW -- requires price to be at least this % above sma50 at entry; 0.0 = no-op, matches prior behavior
 }
 

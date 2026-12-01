@@ -21,6 +21,7 @@ parameter tested today:
 import datetime
 
 from core.backtester import load_backtest_data, replay, summarize, exit_reason_breakdown, WARMUP_BUFFER_DAYS
+from core.daily_runner import ROTATION_SCORE_MARGIN
 from profiles.profile_1_trend_momentum import PROFILE_1_CONFIG
 
 END = datetime.date(2026, 11, 26)
@@ -28,12 +29,9 @@ START = END - datetime.timedelta(days=365 * 15)
 BACKFILL_DAYS = (END - START).days + WARMUP_BUFFER_DAYS
 
 # Current best-known config -- the fixed backdrop for every single-lever sweep below.
+# Current best-known config -- the fixed backdrop for every single-lever sweep below.
 BASE_PROFILE_CONFIG = dict(PROFILE_1_CONFIG)
-BASE_PROFILE_CONFIG["time_stop_trading_days"] = 20
-BASE_PROFILE_CONFIG["min_holding_days_for_trailing_stop"] = 5
-BASE_PROFILE_CONFIG["trailing_stop_atr_multiplier"] = 2.0
-BASE_PROFILE_CONFIG["trend_break_buffer_pct"] = -0.01
-BASE_ROTATION_MARGIN = 1.5
+BASE_ROTATION_MARGIN = ROTATION_SCORE_MARGIN
 
 
 def _run(data, profile_config, rotation_score_margin):

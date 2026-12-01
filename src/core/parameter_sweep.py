@@ -26,7 +26,7 @@ are reproducible across any number of runs.
 import datetime
 
 from core.backtester import load_backtest_data, replay, summarize
-from core.daily_runner import MAX_POSITIONS, CASH_RESERVE_PCT, MIN_ADX, MIN_HOLDING_DAYS_FOR_ROTATION
+from core.daily_runner import MAX_POSITIONS, CASH_RESERVE_PCT, MIN_ADX, MIN_HOLDING_DAYS_FOR_ROTATION, ROTATION_SCORE_MARGIN
 from profiles.profile_1_trend_momentum import PROFILE_1_CONFIG
 
 END_DATE = datetime.date(2026, 11, 26)  # pinned -- same reference date as backtester.py's confirmed baseline
@@ -38,16 +38,12 @@ STEP_YEARS = 1
 # Today's confirmed-best config -- the "held constant" background for
 # every single-parameter sweep below, not the stale original defaults.
 BASE_PROFILE_CONFIG = dict(PROFILE_1_CONFIG)
-BASE_PROFILE_CONFIG["time_stop_trading_days"] = 20
-BASE_PROFILE_CONFIG["min_holding_days_for_trailing_stop"] = 5
-BASE_PROFILE_CONFIG["trailing_stop_atr_multiplier"] = 2.0
-BASE_PROFILE_CONFIG["trend_break_buffer_pct"] = -0.01
 
 BASE_REPLAY_OVERRIDES = {
     "max_positions": MAX_POSITIONS,
     "cash_reserve_pct": CASH_RESERVE_PCT,
     "min_adx": MIN_ADX,
-    "rotation_score_margin": 1.5,  # confirmed-best this session, was 1.0
+        "rotation_score_margin": ROTATION_SCORE_MARGIN,  # confirmed-best this session, was 1.0
     "min_holding_days_for_rotation": MIN_HOLDING_DAYS_FOR_ROTATION,
 }
 

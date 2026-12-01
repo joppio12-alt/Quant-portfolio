@@ -1,3 +1,5 @@
+import argparse
+import csv
 import json
 import time
 import datetime
@@ -18,14 +20,25 @@ REGIME_SMA_WINDOW = 200
 MAX_POSITIONS = 10
 CASH_RESERVE_PCT = 0.10
 MIN_ADX = 20  # quality floor -- a candidate must show genuine trend strength, not just rank well today
-ROTATION_SCORE_MARGIN = 1.0
+ROTATION_SCORE_MARGIN = 1.5
 MIN_HOLDING_DAYS_FOR_ROTATION = 14
-SCENARIO = "zero"
+SCENARIO = "scenario_1"
 
 BENCHMARKS = {"europe": "^STOXX50E", "global": "^GSPC"}
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run the daily trading engine for a given scenario.")
+    parser.add_argument("--scenario", default=SCENARIO,
+                         help="Portfolio scenario name -- determines which saved state/log file is used "
+                              "(e.g. scenario_1, scenario_2). Defaults to scenario_1.")
+    parser.add_argument("--profile", default="profile_1", choices=["profile_1"],
+                         help="Strategy profile to run. Only profile_1 exists today -- this flag is a "
+                              "forward-compatible stub for when multiple profiles are supported.")
+    return parser.parse_args()
 
 
 def load_latest_universe() -> dict:
@@ -68,27 +81,18 @@ def confirm_and_execute_exits(exit_candidates: list, portfolio_state: dict, scen
     if not exit_candidates:
         return portfolio_state
 
-    print("\nThe following positions have hit an exit condition:")
+    print("\nThe following positions have hit an exit condition (auto-approved):")
     for e in exit_candidates:
         print(f"  {e['ticker']}: {e['reason']} at {e['exit_price']} "
               f"({e['shares']} shares, proceeds ~{e['proceeds']})")
 
-    print("\nEnter the tickers you want to exit (comma-separated), 'all', or 'none':")
-    choice = input("> ").strip().lower()
-
-    if choice in ("", "none"):
-        approved_tickers = set()
-    elif choice == "all":
-        approved_tickers = {e["ticker"] for e in exit_candidates}
-    else:
-        approved_tickers = {t.strip().upper() for t in choice.split(",")}
+    approved_tickers = {e["ticker"] for e in exit_candidates}
 
     for e in exit_candidates:
         if e["ticker"] in approved_tickers:
             portfolio_state = remove_position(portfolio_state, e["ticker"], e["exit_price"])
             print(f"Recorded exit: {e['ticker']}")
 
-    save_portfolio(portfolio_state, scenario)
     return portfolio_state
 
 
@@ -190,15 +194,8 @@ def select_shortlist(ranked_candidates: list, portfolio_state: dict, portfolio_v
 
 
 def confirm_and_record(shortlist: list, portfolio_state: dict, scenario: str = SCENARIO) -> dict:
-    print("\nEnter the tickers you want to take (comma-separated), 'all', or 'none':")
-    choice = input("> ").strip().lower()
-
-    if choice in ("", "none"):
-        approved_tickers = set()
-    elif choice == "all":
-        approved_tickers = {c["ticker"] for c in shortlist}
-    else:
-        approved_tickers = {t.strip().upper() for t in choice.split(",")}
+    print(f"\nTaking all {len(shortlist)} shortlisted candidate(s) (auto-approved):")
+    approved_tickers = {c["ticker"] for c in shortlist}
 
     today_str = datetime.date.today().isoformat()
     for c in shortlist:
@@ -216,7 +213,6 @@ def confirm_and_record(shortlist: list, portfolio_state: dict, scenario: str = S
             )
             print(f"Recorded entry: {c['ticker']}")
 
-    save_portfolio(portfolio_state, scenario)
     return portfolio_state
 
 
@@ -270,51 +266,72 @@ def confirm_and_execute_rotation(rotation: dict, portfolio_state: dict, scenario
     buy = rotation["buy"]
     margin = buy["score"] - rotation["sell_score"]
     print(f"\nRotation opportunity: {buy['ticker']} (score={buy['score']:.2f}) would replace "
-          f"{sell['ticker']} (score={rotation['sell_score']:.2f}) -- margin {margin:.2f}.")
-    print("Confirm this swap? (y/n):")
-    choice = input("> ").strip().lower()
-    if choice == "y":
-        # Affordability check -- without this, a rotation buy could be sized
-        # against stale/mark-to-market portfolio value that cash on hand
-        # doesn't actually support, driving cash negative. Only proceed if
-        # the buy is covered by what the sell actually frees up.
-        sell_proceeds = rotation["sell_price"] * sell["shares"]
-        cash_after_sell = portfolio_state["cash"] + sell_proceeds
-        if buy["cost"] > cash_after_sell:
-            print(f"Rotation aborted: buying {buy['ticker']} would cost {buy['cost']:.2f} "
-                  f"but only {cash_after_sell:.2f} would be available after selling "
-                  f"{sell['ticker']}. Skipping -- no partial swap, no cash overdraft.")
-            return portfolio_state
+          f"{sell['ticker']} (score={rotation['sell_score']:.2f}) -- margin {margin:.2f} (auto-approved).")
 
-        portfolio_state = remove_position(portfolio_state, sell["ticker"], rotation["sell_price"])
-        today_str = datetime.date.today().isoformat()
-        portfolio_state = add_position(
-            portfolio_state,
-            ticker=buy["ticker"],
-            sector=buy["sector"],
-            entry_date=today_str,
-            entry_price=buy["close"],
-            shares=buy["shares"],
-            stop_price=buy["stop_price"],
-            track=buy["track"],
-            atr_at_entry=buy["atr14"],
-        )
-        save_portfolio(portfolio_state, scenario)
-        print(f"Rotation executed: sold {sell['ticker']}, bought {buy['ticker']}")
-    else:
-        print("Rotation declined.")
+    # Affordability check -- without this, a rotation buy could be sized
+    # against stale/mark-to-market portfolio value that cash on hand
+    # doesn't actually support, driving cash negative. Only proceed if
+    # the buy is covered by what the sell actually frees up.
+    sell_proceeds = rotation["sell_price"] * sell["shares"]
+    cash_after_sell = portfolio_state["cash"] + sell_proceeds
+    if buy["cost"] > cash_after_sell:
+        print(f"Rotation aborted: buying {buy['ticker']} would cost {buy['cost']:.2f} "
+              f"but only {cash_after_sell:.2f} would be available after selling "
+              f"{sell['ticker']}. Skipping -- no partial swap, no cash overdraft.")
+        return portfolio_state
+
+    portfolio_state = remove_position(portfolio_state, sell["ticker"], rotation["sell_price"])
+    today_str = datetime.date.today().isoformat()
+    portfolio_state = add_position(
+        portfolio_state,
+        ticker=buy["ticker"],
+        sector=buy["sector"],
+        entry_date=today_str,
+        entry_price=buy["close"],
+        shares=buy["shares"],
+        stop_price=buy["stop_price"],
+        track=buy["track"],
+        atr_at_entry=buy["atr14"],
+    )
+    print(f"Rotation executed: sold {sell['ticker']}, bought {buy['ticker']}")
     return portfolio_state
 
 
+def log_daily_snapshot(portfolio_state: dict, scenario: str, as_of: str = None) -> None:
+    """Appends one row per day to a running CSV log, so the portfolio's
+    day-by-day history survives even though save_portfolio() only ever
+    keeps the latest state. This is what the eventual equity curve /
+    report gets built from -- call it once per run, after the day's
+    decisions are made, regardless of whether anything happened."""
+    as_of = as_of or datetime.date.today().isoformat()
+    log_path = DATA_DIR / f"daily_log_{scenario}.csv"
+    is_new = not log_path.exists()
+    with open(log_path, "a", newline="") as f:
+        writer = csv.writer(f)
+        if is_new:
+            writer.writerow(["date", "cash", "invested", "portfolio_value", "open_positions"])
+        invested = total_invested(portfolio_state)
+        writer.writerow([
+            as_of,
+            round(portfolio_state["cash"], 2),
+            round(invested, 2),
+            round(portfolio_state["cash"] + invested, 2),
+            position_count(portfolio_state),
+        ])
+
+
 if __name__ == "__main__":
+    args = parse_args()
+    scenario = args.scenario
+
     universe = load_latest_universe()
     all_tickers = universe["europe"] + universe["global"]
 
-    portfolio_state = load_portfolio(SCENARIO)
+    portfolio_state = load_portfolio(scenario)
     held = held_tickers(portfolio_state)
     download_list = sorted(set(all_tickers) | held)
 
-    print(f"Portfolio ({SCENARIO}): cash={portfolio_state['cash']:.2f}, "
+    print(f"Portfolio ({scenario}): cash={portfolio_state['cash']:.2f}, "
           f"invested={total_invested(portfolio_state):.2f}, open positions={position_count(portfolio_state)}")
 
     start = time.time()
@@ -328,9 +345,8 @@ if __name__ == "__main__":
         print("\nChecking open positions for exit conditions...")
         exit_candidates = check_open_positions(portfolio_state, price_data)
         if exit_candidates:
-            portfolio_state = confirm_and_execute_exits(exit_candidates, portfolio_state)
+            portfolio_state = confirm_and_execute_exits(exit_candidates, portfolio_state, scenario)
         else:
-            save_portfolio(portfolio_state, SCENARIO)
             print("No exit conditions triggered today.")
 
     portfolio_value = portfolio_state["cash"] + total_invested(portfolio_state)
@@ -349,10 +365,19 @@ if __name__ == "__main__":
                   f"close={c['close']}, stop={c['stop_price']}, buy {c['shares']} shares (~{c['cost']})")
 
         if shortlist:
-            portfolio_state = confirm_and_record(shortlist, portfolio_state)
+            portfolio_state = confirm_and_record(shortlist, portfolio_state, scenario)
 
         rotation = evaluate_rotation(blocked, portfolio_state, price_data, benchmarks, scoring_params)
         if rotation:
-            portfolio_state = confirm_and_execute_rotation(rotation, portfolio_state)
+            portfolio_state = confirm_and_execute_rotation(rotation, portfolio_state, scenario)
     else:
         print("No candidates today.")
+
+    print("\nCommit today's transactions to the saved portfolio state? (y/n):")
+    choice = input("> ").strip().lower()
+    if choice == "y":
+        save_portfolio(portfolio_state, scenario)
+        log_daily_snapshot(portfolio_state, scenario)
+        print("Committed -- portfolio state and daily log updated.")
+    else:
+        print("Discarded -- this was a test run, nothing was saved.")
