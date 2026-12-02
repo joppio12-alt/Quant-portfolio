@@ -61,8 +61,8 @@ def held_tickers(state: dict) -> set:
 
 
 def add_position(state: dict, ticker: str, sector: str, entry_date: str,
-                  entry_price: float, shares: int, stop_price: float, track: str,
-                  atr_at_entry: float) -> dict:
+                  entry_price: float, shares: int, stop_price: float = None,
+                  track: str = None, atr_at_entry: float = None) -> dict:
     cost = shares * entry_price
     state["positions"].append({
         "ticker": ticker,

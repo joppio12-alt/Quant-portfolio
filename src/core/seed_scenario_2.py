@@ -9,6 +9,10 @@ own call that the original purchase conditions don't matter for this
 scenario. Refuses to run if scenario_2 already has open positions, so
 it can't silently double-seed or clobber a scenario you've already
 started running.
+
+Real holdings data lives in core/real_holdings.py (shared with
+core/seed_profile2_holdings.py) -- update that one file if your real
+holdings change, not here.
 """
 
 import datetime
@@ -17,41 +21,10 @@ from core.signals import add_indicators
 from core.price_cache import get_price_history
 from core.portfolio import load_portfolio, save_portfolio, add_position
 from core.daily_runner import load_latest_universe
+from core.real_holdings import REAL_CASH, HOLDINGS
 from profiles.profile_1_trend_momentum import PROFILE_1_CONFIG
 
 SCENARIO = "scenario_2"
-REAL_CASH = 488.21
-
-# (ticker, shares, track) -- track drives the DEGIRO fee model
-# (commission + FX fee for "global", lower flat commission for
-# "europe"). These reflect economic exposure, not literal listing
-# venue -- e.g. Apple/Chevron/Caterpillar are held via a German/
-# Tradegate venue on DEGIRO but are genuinely USD-denominated global
-# holdings, so they're classified "global" here.
-HOLDINGS = [
-    ("AKZA.AS", 7, "europe"),
-    ("GOOGL", 3, "global"),
-    ("AAPL", 7, "global"),
-    ("MT.AS", 17, "europe"),
-    ("ASM.AS", 2, "europe"),
-    ("ASML.AS", 3, "europe"),
-    ("BESI.AS", 7, "europe"),
-    ("CAT", 2, "global"),
-    ("CVX", 3, "global"),
-    ("KO", 10, "global"),
-    ("CVS", 12, "global"),
-    ("DBK.DE", 37, "europe"),
-    ("INGA.AS", 75, "europe"),
-    ("JNJ", 3, "global"),
-    ("AD.AS", 20, "europe"),
-    ("KPN.AS", 300, "europe"),
-    ("LKFT.AS", 6, "europe"),
-    ("MBG.DE", 9, "europe"),
-    ("MSFT", 3, "global"),
-    ("SHELL.AS", 22, "europe"),
-    ("UNA.AS", 10, "europe"),
-    ("WHA.AS", 50, "europe"),
-]
 
 
 def main():

@@ -1,8 +1,10 @@
+import importlib
 import argparse
 import csv
 import json
 import time
 import datetime
+from core.vault_log import write_vault_log
 from pathlib import Path
 
 from core.signals import add_indicators, add_relative_strength
@@ -12,7 +14,24 @@ from core.portfolio import (
     held_tickers, add_position, remove_position, save_portfolio,
 )
 from core.price_cache import get_price_history, get_benchmark_history
-from profiles.profile_1_trend_momentum import add_entry_signal, check_exit, trading_days_held
+
+PROFILE_REGISTRY = {
+    "profile_1": "profiles.profile_1_trend_momentum",
+    # "profile_2": "profiles.profile_2_buffett",  # not implemented yet -- needs fundamentals/news/LLM
+    #                                               infrastructure first, see claude/development-backlog.md item 3b
+}
+
+
+def load_profile(profile_name: str):
+    """Dynamically imports the chosen profile module. Every profile
+    module must expose add_entry_signal(df) -> df, check_exit(position,
+    today_row) -> dict, and trading_days_held(entry_date) -> int --
+    daily_runner.py doesn't know or care HOW a profile decides, only
+    that it exposes this interface."""
+    if profile_name not in PROFILE_REGISTRY:
+        raise ValueError(f"Unknown profile {profile_name!r}. Available: {list(PROFILE_REGISTRY)}")
+    module = importlib.import_module(PROFILE_REGISTRY[profile_name])
+    return module.add_entry_signal, module.check_exit, module.trading_days_held
 
 PRICE_LOOKBACK_DAYS = 185       # equivalent to the old LOOKBACK = "6mo"
 BENCHMARK_LOOKBACK_DAYS = 730   # equivalent to the old BENCHMARK_LOOKBACK = "2y"
@@ -35,9 +54,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scenario", default=SCENARIO,
                          help="Portfolio scenario name -- determines which saved state/log file is used "
                               "(e.g. scenario_1, scenario_2). Defaults to scenario_1.")
-    parser.add_argument("--profile", default="profile_1", choices=["profile_1"],
-                         help="Strategy profile to run. Only profile_1 exists today -- this flag is a "
-                              "forward-compatible stub for when multiple profiles are supported.")
+    parser.add_argument("--profile", default="profile_1", choices=list(PROFILE_REGISTRY),
+                         help="Strategy profile to run -- determines the entry/exit decision logic used.")
     return parser.parse_args()
 
 
@@ -54,7 +72,7 @@ def market_regime_ok(benchmark_df, window: int = REGIME_SMA_WINDOW) -> bool:
     return bool(benchmark_df["Close"].iloc[-1] > sma.iloc[-1])
 
 
-def check_open_positions(portfolio_state: dict, price_data: dict) -> list:
+def check_open_positions(portfolio_state: dict, price_data: dict, check_exit) -> list:
     exit_candidates = []
     for position in portfolio_state["positions"]:
         ticker = position["ticker"]
@@ -96,7 +114,7 @@ def confirm_and_execute_exits(exit_candidates: list, portfolio_state: dict, scen
     return portfolio_state
 
 
-def find_candidates(universe: dict, price_data: dict, benchmarks: dict, portfolio_value: float) -> list:
+def find_candidates(universe: dict, price_data: dict, benchmarks: dict, portfolio_value: float, add_entry_signal) -> list:
     europe_set = set(universe["europe"])
     sectors = universe.get("sectors", {})
     candidates = []
@@ -233,7 +251,7 @@ def score_held_position(position: dict, price_data: dict, benchmarks: dict, scor
 
 
 def evaluate_rotation(blocked_candidates: list, portfolio_state: dict, price_data: dict,
-                       benchmarks: dict, scoring_params: tuple) -> dict:
+                    benchmarks: dict, scoring_params: tuple, trading_days_held) -> dict:
     if not blocked_candidates or not portfolio_state["positions"]:
         return None
 
@@ -323,6 +341,7 @@ def log_daily_snapshot(portfolio_state: dict, scenario: str, as_of: str = None) 
 if __name__ == "__main__":
     args = parse_args()
     scenario = args.scenario
+    add_entry_signal, check_exit, trading_days_held = load_profile(args.profile)
 
     universe = load_latest_universe()
     all_tickers = universe["europe"] + universe["global"]
@@ -335,15 +354,17 @@ if __name__ == "__main__":
           f"invested={total_invested(portfolio_state):.2f}, open positions={position_count(portfolio_state)}")
 
     start = time.time()
-    print(f"\nFetching price history for {len(download_list)} tickers "
-          f"(cache serves what's already stored, Yahoo only fills the gap)...")
     price_data = get_price_history(download_list, min_lookback_days=PRICE_LOOKBACK_DAYS)
     benchmarks = get_benchmark_history(BENCHMARKS, min_lookback_days=BENCHMARK_LOOKBACK_DAYS)
     print(f"Ready: {len(price_data)} tickers + {len(benchmarks)} benchmarks in {time.time() - start:.1f}s")
 
+    exit_candidates = []
+    shortlist = []
+    rotation = None
+
     if portfolio_state["positions"]:
         print("\nChecking open positions for exit conditions...")
-        exit_candidates = check_open_positions(portfolio_state, price_data)
+        exit_candidates = check_open_positions(portfolio_state, price_data, check_exit)
         if exit_candidates:
             portfolio_state = confirm_and_execute_exits(exit_candidates, portfolio_state, scenario)
         else:
@@ -352,22 +373,15 @@ if __name__ == "__main__":
     portfolio_value = portfolio_state["cash"] + total_invested(portfolio_state)
 
     print("\nScanning for entry signals...")
-    candidates = find_candidates(universe, price_data, benchmarks, portfolio_value)
+    candidates = find_candidates(universe, price_data, benchmarks, portfolio_value, add_entry_signal)
     print(f"Found {len(candidates)} raw entry candidate(s) today")
 
     if candidates:
         ranked, scoring_params = score_candidates(candidates)
         shortlist, blocked = select_shortlist(ranked, portfolio_state, portfolio_value)
-
-        print(f"\nShortlist after ranking + caps ({len(shortlist)} of {len(ranked)}):\n")
-        for c in shortlist:
-            print(f"  {c['ticker']} ({c['sector']}, {c['track']}): score={c['score']:.2f}, "
-                  f"close={c['close']}, stop={c['stop_price']}, buy {c['shares']} shares (~{c['cost']})")
-
         if shortlist:
             portfolio_state = confirm_and_record(shortlist, portfolio_state, scenario)
-
-        rotation = evaluate_rotation(blocked, portfolio_state, price_data, benchmarks, scoring_params)
+        rotation = evaluate_rotation(blocked, portfolio_state, price_data, benchmarks, scoring_params, trading_days_held)
         if rotation:
             portfolio_state = confirm_and_execute_rotation(rotation, portfolio_state, scenario)
     else:
@@ -378,6 +392,27 @@ if __name__ == "__main__":
     if choice == "y":
         save_portfolio(portfolio_state, scenario)
         log_daily_snapshot(portfolio_state, scenario)
-        print("Committed -- portfolio state and daily log updated.")
+
+        vault_lines = []
+        if exit_candidates:
+            vault_lines.append("## Exits")
+            for e in exit_candidates:
+                vault_lines.append(f"- **{e['ticker']}**: {e['reason']} at {e['exit_price']} "
+                                    f"({e['shares']} shares, proceeds ~{e['proceeds']})")
+        if shortlist:
+            vault_lines.append("## New entries")
+            for c in shortlist:
+                vault_lines.append(f"- **{c['ticker']}** ({c['sector']}, {c['track']}): "
+                                    f"score={c['score']:.2f}, bought {c['shares']} shares @ {c['close']} "
+                                    f"(stop {c['stop_price']})")
+        if rotation:
+            vault_lines.append("## Rotation")
+            vault_lines.append(f"- Sold **{rotation['sell']['ticker']}** (score={rotation['sell_score']:.2f}), "
+                                f"bought **{rotation['buy']['ticker']}** (score={rotation['buy']['score']:.2f})")
+        if not vault_lines:
+            vault_lines.append("No transactions today.")
+
+        write_vault_log(scenario, "Profile 1", vault_lines)
+        print("Committed -- portfolio state, daily log, and vault note updated.")
     else:
         print("Discarded -- this was a test run, nothing was saved.")
