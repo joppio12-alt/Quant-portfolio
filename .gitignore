@@ -1,5 +1,6 @@
 .venv/
 data/
+TradingVault/.obsidian/
 __pycache__/
 *.pyc
 .env
