@@ -1,3 +1,5 @@
+# Profile 1 — The Systematic Trend-Follower
+
 ## Identity
 
 Disciplined, rules-based, unemotional. Has no opinions about news, companies, or macro conditions — reacts only to price action and momentum. Values consistency and reproducibility over individual judgment. Where Profile 2 reasons about businesses, Profile 1 reasons only about price and trend strength.
@@ -17,7 +19,9 @@ Unlike Profile 2 (modeled on a real investor's known philosophy), Profile 1's "p
 
 ## What this profile looks at
 
-Technical only: SMA50 trend+slope, RSI14, MACD, ADX14, ATR14. Full validated spec: see `claude/profile-1-final-spec.md` and `claude/quant-backtest-findings.md`. Explicitly NOT: fundamentals, news, management quality, macro conditions.
+Technical only: SMA50 trend+slope, RSI14, MACD, ADX14, ATR14. Full validated spec: see [[profile-1-final-spec]] and [[quant-backtest-findings]]. Explicitly NOT: fundamentals, news, management quality, macro conditions.
+
+Related notes: [[Profile 2 - Warren Buffett]], [[development-backlog]]
 
 ## Revision history
 

@@ -185,7 +185,7 @@ def evaluate_ticker(ticker, client=None, persona_text=None, max_age_hours=168, h
 
 if __name__ == "__main__":
     from core.daily_runner import load_latest_universe
-    from profiles.profile_2_screener import screen_tickers
+    from profiles.profile_2.screener import screen_tickers
 
     universe = load_latest_universe()
     all_tickers = list(set(universe["europe"] + universe["global"]))

@@ -53,7 +53,7 @@ from core.daily_runner import (
     load_latest_universe, zscore_params, apply_zscore,
     score_candidates, select_shortlist,
 )
-from profiles.profile_1_trend_momentum import add_entry_signal, check_exit, trading_days_held, PROFILE_1_CONFIG
+from profiles.profile_1.strategy import add_entry_signal, check_exit, trading_days_held, PROFILE_1_CONFIG
 
 RISK_PCT = 0.01
 REGIME_SMA_WINDOW = 200

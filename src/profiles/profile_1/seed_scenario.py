@@ -22,7 +22,7 @@ from core.price_cache import get_price_history
 from core.portfolio import load_portfolio, save_portfolio, add_position
 from core.daily_runner import load_latest_universe
 from core.real_holdings import REAL_CASH, HOLDINGS
-from profiles.profile_1_trend_momentum import PROFILE_1_CONFIG
+from profiles.profile_1.strategy import PROFILE_1_CONFIG
 
 SCENARIO = "scenario_2"
 

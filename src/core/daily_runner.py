@@ -16,8 +16,8 @@ from core.portfolio import (
 from core.price_cache import get_price_history, get_benchmark_history
 
 PROFILE_REGISTRY = {
-    "profile_1": "profiles.profile_1_trend_momentum",
-    # "profile_2": "profiles.profile_2_buffett",  # not implemented yet -- needs fundamentals/news/LLM
+    "profile_1": "profiles.profile_1.strategy",
+    # "profile_2": "profiles.profile_2.strategy",  # not implemented yet -- needs fundamentals/news/LLM
     #                                               infrastructure first, see claude/development-backlog.md item 3b
 }
 
@@ -320,22 +320,39 @@ def log_daily_snapshot(portfolio_state: dict, scenario: str, as_of: str = None) 
     day-by-day history survives even though save_portfolio() only ever
     keeps the latest state. This is what the eventual equity curve /
     report gets built from -- call it once per run, after the day's
-    decisions are made, regardless of whether anything happened."""
+    decisions are made, regardless of whether anything happened.
+    Idempotent per date: re-running and re-committing on the same day
+    overwrites that day's row instead of duplicating it."""
     as_of = as_of or datetime.date.today().isoformat()
     log_path = DATA_DIR / f"daily_log_{scenario}.csv"
-    is_new = not log_path.exists()
-    with open(log_path, "a", newline="") as f:
-        writer = csv.writer(f)
-        if is_new:
-            writer.writerow(["date", "cash", "invested", "portfolio_value", "open_positions"])
-        invested = total_invested(portfolio_state)
-        writer.writerow([
-            as_of,
-            round(portfolio_state["cash"], 2),
-            round(invested, 2),
-            round(portfolio_state["cash"] + invested, 2),
-            position_count(portfolio_state),
-        ])
+
+    rows = []
+    if log_path.exists():
+        with open(log_path, "r", newline="") as f:
+            rows = list(csv.reader(f))
+
+    header = ["date", "cash", "invested", "portfolio_value", "open_positions"]
+    invested = total_invested(portfolio_state)
+    new_row = [
+        as_of,
+        round(portfolio_state["cash"], 2),
+        round(invested, 2),
+        round(portfolio_state["cash"] + invested, 2),
+        position_count(portfolio_state),
+    ]
+
+    if not rows:
+        rows = [header, new_row]
+    else:
+        existing_dates = [r[0] for r in rows[1:]]
+        if as_of in existing_dates:
+            idx = existing_dates.index(as_of) + 1  # +1 for header offset
+            rows[idx] = [str(v) for v in new_row]
+        else:
+            rows.append(new_row)
+
+    with open(log_path, "w", newline="") as f:
+        csv.writer(f).writerows(rows)
 
 
 if __name__ == "__main__":
@@ -412,7 +429,7 @@ if __name__ == "__main__":
         if not vault_lines:
             vault_lines.append("No transactions today.")
 
-        write_vault_log(scenario, "Profile 1", vault_lines)
+        write_vault_log(scenario, "Profile 1", vault_lines, portfolio_state)
         print("Committed -- portfolio state, daily log, and vault note updated.")
     else:
         print("Discarded -- this was a test run, nothing was saved.")

@@ -23,7 +23,7 @@ from core.portfolio import (
     add_position, remove_position, position_count, sector_counts,
     sector_capital, total_invested, held_tickers,
 )
-from profiles.profile_1_trend_momentum import add_entry_signal, check_exit
+from profiles.profile_1.strategy import add_entry_signal, check_exit, trading_days_held
 from core.daily_runner import (
     select_shortlist, confirm_and_record, check_open_positions,
     confirm_and_execute_exits, score_candidates, evaluate_rotation,
@@ -51,7 +51,7 @@ def test_position_sizing_zero_stop_distance():
 
 
 # ---------------------------------------------------------------------
-# Entry signal (profiles.profile_1_trend_momentum)
+# Entry signal (profiles.profile_1.strategy)
 # ---------------------------------------------------------------------
 
 def test_entry_signal_fires_on_trend_plus_momentum():
@@ -87,7 +87,7 @@ def test_entry_signal_does_not_fire_without_momentum():
 
 
 # ---------------------------------------------------------------------
-# Exit conditions (profiles.profile_1_trend_momentum.check_exit)
+# Exit conditions (profiles.profile_1.strategy.check_exit)
 # ---------------------------------------------------------------------
 
 def test_check_exit_trailing_stop():
@@ -114,8 +114,11 @@ def test_check_exit_time_stop_on_stagnant_position():
     old_date = (datetime.date.today() - datetime.timedelta(days=45)).isoformat()
     position = {"entry_price": 100.0, "entry_date": old_date, "shares": 1,
                 "highest_close": 100.0, "atr_at_entry": 2.0}
-    # Close == entry price (flat, not profitable) and well past the 30-trading-day mark
-    today_row = pd.Series({"Close": 100.0, "sma50": 100.0, "atr14": 2.0})
+    # Close == entry price (flat, not profitable) and well past the time-stop window.
+    # sma50 is set well below Close (95.0, not 100.0) so trend_break's -1% buffer
+    # (close < sma50 * 1.01) doesn't preempt the time_stop check -- this isolates
+    # the time_stop condition specifically, rather than accidentally testing trend_break.
+    today_row = pd.Series({"Close": 100.0, "sma50": 95.0, "atr14": 2.0})
     result = check_exit(position, today_row)
     assert result["exit"] is True
     assert result["reason"] == "time_stop"
@@ -184,7 +187,14 @@ def test_select_shortlist_respects_sector_cap_and_cash_reserve():
 
 
 # ---------------------------------------------------------------------
-# Confirm-and-record / confirm-and-execute-exits (human-in-the-loop steps)
+# Confirm-and-record / confirm-and-execute-exits
+#
+# Note: confirm_and_record() is fully automated by design (see
+# claude/profile-1-final-spec.md) -- it auto-approves every candidate
+# in the shortlist and no longer takes a per-trade accept/decline
+# prompt. There is deliberately no "declines everything" test here
+# anymore -- that behavior was intentionally removed from the engine,
+# not a regression to guard against.
 # ---------------------------------------------------------------------
 
 @patch("builtins.input", return_value="all")
@@ -197,18 +207,6 @@ def test_confirm_and_record_writes_approved_entry(mock_input):
     state = confirm_and_record(shortlist, state, scenario="test_engine")
     assert held_tickers(state) == {"Y"}
     assert state["cash"] == 9800.0
-
-
-@patch("builtins.input", return_value="none")
-def test_confirm_and_record_respects_a_decline(mock_input):
-    state = {"cash": 10000.0, "positions": []}
-    shortlist = [
-        {"ticker": "Y", "sector": "Energy", "close": 20.0, "stop_price": 18.0,
-         "shares": 10, "cost": 200.0, "track": "global", "atr14": 1.0},
-    ]
-    state = confirm_and_record(shortlist, state, scenario="test_engine")
-    assert held_tickers(state) == set()
-    assert state["cash"] == 10000.0
 
 
 @patch("builtins.input", return_value="all")
@@ -245,7 +243,11 @@ def test_check_open_positions_detects_trend_break():
     ]}
     price_data = {"SYN": prices}
 
-    exit_candidates = check_open_positions(state, price_data)
+    # check_exit is injected explicitly -- daily_runner.py's
+    # check_open_positions() is profile-agnostic, so it takes the
+    # profile's own check_exit function as an argument rather than
+    # importing Profile 1's directly.
+    exit_candidates = check_open_positions(state, price_data, check_exit)
     assert len(exit_candidates) == 1
     assert exit_candidates[0]["ticker"] == "SYN"
     assert exit_candidates[0]["reason"] == "trend_break"
@@ -272,8 +274,10 @@ def test_rotation_fires_when_margin_clears_threshold(mock_input, mock_score_held
          "atr_at_entry": 1.0, "highest_close": 30.0},
     ]}
 
+    # trading_days_held is injected explicitly -- same profile-agnostic
+    # pattern as check_open_positions() above.
     rotation = evaluate_rotation([strong_candidate], state, price_data={}, benchmarks={},
-                                  scoring_params=(0, 1, 0, 1))
+                                  scoring_params=(0, 1, 0, 1), trading_days_held=trading_days_held)
     assert rotation is not None
     assert rotation["buy"]["ticker"] == "STRONG"
     assert rotation["sell"]["ticker"] == "WEAK"
@@ -297,7 +301,7 @@ def test_rotation_does_not_fire_when_margin_is_too_small(mock_score_held):
     ]}
 
     rotation = evaluate_rotation([marginal_candidate], state, price_data={}, benchmarks={},
-                                  scoring_params=(0, 1, 0, 1))
+                                  scoring_params=(0, 1, 0, 1), trading_days_held=trading_days_held)
     assert rotation is None
 
 
@@ -314,7 +318,7 @@ def test_rotation_ignores_positions_held_less_than_minimum():
     ]}
 
     rotation = evaluate_rotation([strong_candidate], state, price_data={}, benchmarks={},
-                                  scoring_params=(0, 1, 0, 1))
+                                  scoring_params=(0, 1, 0, 1), trading_days_held=trading_days_held)
     assert rotation is None  # NEW hasn't cleared the 14-day minimum holding period
 
 

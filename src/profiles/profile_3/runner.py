@@ -1,0 +1,603 @@
+"""
+profiles/profile_3/runner.py
+
+Weekly(-ish) entrypoint for Profile 3 (The Full In-Depth Quant). Follows
+the same standalone-runner pattern as profiles/profile_2/runner.py --
+Profile 3's flow (four factor sleeves -> regime-aware HRP sizing) doesn't
+fit daily_runner.py's generic position-based abstraction
+(add_entry_signal/check_exit/trading_days_held), built for Profile 1's
+single-ticker trend model, so it isn't registered in PROFILE_REGISTRY.
+
+Cycle, each run:
+  1. Load the universe + current portfolio state, download enough price
+     history to support both factor formation and the 2-year regime
+     lookback (sizing.REGIME_LOOKBACK_DAYS).
+  2. Fetch (disk-cached) fundamentals for every ticker the sleeves might
+     need, build the blended "market" return series sleeves/sizing both
+     use for the momentum crash indicator and the regime model
+     (0.5*Europe + 0.5*Global benchmark daily returns -- the blend was
+     an explicit choice: the universe mixes both tracks and neither
+     paper's original methodology prescribes a single proxy).
+  3. sleeves.run_sleeves() -- each sleeve rebalances on its own clock;
+     sleeves.combine_sleeves() -- equal-budget mix across the four,
+     giving the combined MEMBERSHIP (and a naive within-sleeve weight
+     that sizing then overrides).
+  4. sizing.size_portfolio() -- regime-aware HRP over that membership.
+     This is the actual weight the portfolio trades to.
+  5. reflection.maybe_reflect() -- bounded sanity check against the
+     Obsidian persona doc, computed BEFORE the commit prompt so a
+     FLAGGED/UNAVAILABLE result is visible to the human in the loop
+     deciding whether to commit. It never blocks or alters a trade by
+     itself.
+  6. Diff target weights against current holdings and trade the
+     difference, then the same single commit/discard gate every other
+     profile uses.
+
+Three trade categories come out of that diff, using core/portfolio.py's
+add_position/remove_position (whole position) and add_to_position/
+trim_position/resize_position (partial resize of an existing position):
+  - EXITS: held, no longer in the target set -> remove_position in full.
+    Always executed first, unconditionally (frees cash, auto-approved
+    like every other profile's exits).
+  - TRIMS: held, still in the target set, but target_shares < current
+    shares -> trim_position down to the new target immediately,
+    unconditionally -- reducing risk/size is never cash-negative, so
+    there's no reason to gate it behind the cash-reserve/priority logic
+    below. UNLESS the trim itself is too small to clear the transaction-
+    cost filter, in which case the position is left at its current size
+    this cycle.
+  - NEW ENTRIES and TOP-UPS compete for the same limited cash, so they're
+    merged into one priority queue ranked by target weight, highest-
+    conviction first (Arnott/Li/Linnainmaa priority-best logic), and
+    filled while cash remains above the reserve floor. A candidate that
+    doesn't fit is skipped (not blocking), and smaller candidates later
+    in the queue are still attempted. New entries use add_position; a
+    top-up on a currently-held ticker uses resize_position so its cost
+    basis becomes the correct weighted-average rather than a second,
+    separate lot.
+
+Every candidate trade (new entry, top-up, or trim) is also passed through
+a transaction-cost filter (_passes_cost_filter) before being considered --
+a flat per-trade brokerage fee against a small trade value can represent
+a large, immediate, structural loss that a factor premium has no realistic
+chance of recovering. Exits are deliberately exempt: dropping a name from
+the target set is a strategy-fit decision, not a sizing decision, and is
+always executed regardless of trade size.
+
+Sleeve state, regime state, and the portfolio itself are all only
+persisted to disk on commit -- a discarded/test run leaves no trace,
+same discipline as every other profile. The one exception is the
+reflection log (reflection.write_reflection_log, called inside
+maybe_reflect): it's a standing audit trail of every sanity check this
+profile has ever run, deliberately independent of whether that
+cycle's trades were committed -- see reflection.py's docstring.
+"""
+
+import argparse
+import datetime
+import pickle
+from pathlib import Path
+
+import pandas as pd
+
+from core.portfolio import (
+    load_portfolio, save_portfolio, held_tickers, total_invested,
+    position_count, add_position, remove_position, resize_position,
+)
+from core.price_cache import get_price_history, get_benchmark_history
+from core.daily_runner import load_latest_universe, log_daily_snapshot, BENCHMARKS
+from core.vault_log import write_vault_log
+from core.fundamentals import fetch_fundamentals, Fundamentals
+
+from profiles.profile_3.sleeves import (
+    SLEEVE_NAMES, load_sleeve_state, save_sleeve_state, run_sleeves, combine_sleeves,
+)
+from profiles.profile_3.sizing import (
+    REGIME_LOOKBACK_DAYS, load_regime_state, save_regime_state, size_portfolio,
+)
+from profiles.profile_3.reflection import maybe_reflect, STATUS_OK
+
+PROFILE_NAME = "Profile 3 (Full Quant)"
+DEFAULT_SCENARIO = "profile3_fresh"
+
+# 2 calendar years of trading history (REGIME_LOOKBACK_DAYS=504 trading
+# days) needs a comfortable calendar-day buffer once weekends/holidays
+# are accounted for -- 760 clears that with room to spare, matching the
+# same spirit as daily_runner.BENCHMARK_LOOKBACK_DAYS=730 but padded
+# since sizing's own lookback is counted in trading days, not calendar.
+PRICE_LOOKBACK_DAYS = 760
+BENCHMARK_LOOKBACK_DAYS_P3 = 760
+
+CASH_RESERVE_PCT = 0.05
+
+FUNDAMENTALS_CACHE_FILE = Path("../data/profile_3_cache/fundamentals_cache.pkl")
+FUNDAMENTALS_CACHE_MAX_STALENESS_DAYS = 7
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Run the Profile 3 (Full In-Depth Quant) engine.")
+    parser.add_argument("--scenario", default=DEFAULT_SCENARIO,
+                         help=f"Portfolio scenario name. Defaults to {DEFAULT_SCENARIO!r}. "
+                              "Must not collide with other profiles' scenario names.")
+    parser.add_argument("--force-refresh-fundamentals", action="store_true",
+                         help="Ignore the fundamentals cache and refetch every ticker from yfinance.")
+    return parser.parse_args()
+
+# --- Transaction cost model ------------------------------------------------
+# DEGIRO (NL account) per-trade flat fees, approximate, late 2026. These are
+# flat-EUR, not percentage-based, which is what makes them dangerous for an
+# ERC/HRP-sized portfolio: a trade sized purely by target weight can be
+# economically nonsensical once a fixed cost is paid on top of it. This has
+# nothing to do with the factor model itself -- it's a real execution
+# constraint the sizing step has no visibility into, so it's enforced here,
+# after sizing, as a trade-level gate, uniformly across all candidates (no
+# per-name judgment calls, consistent with this profile's fully rules-based
+# design).
+EXCHANGE_FEES = {
+    ".AS": 3.00,   # Euronext Amsterdam
+}
+DEFAULT_EXCHANGE_FEE = 4.90  # XETRA/Paris/Milan/Madrid/Brussels/Helsinki/other EU
+US_EXCHANGE_FEE = 2.00       # no suffix -> NYSE/NASDAQ
+
+MAX_FEE_RATIO = 0.015   # skip a trade if the estimated fee exceeds 1.5% of its value
+MIN_TRADE_VALUE = 50.0  # and skip a trade worth less than this outright, regardless of ratio
+
+
+def _estimate_fee(ticker: str) -> float:
+    for suffix, fee in EXCHANGE_FEES.items():
+        if ticker.endswith(suffix):
+            return fee
+    if "." not in ticker:
+        return US_EXCHANGE_FEE
+    return DEFAULT_EXCHANGE_FEE
+
+
+def _passes_cost_filter(ticker: str, trade_value: float) -> bool:
+    """True if a trade of this size is economical enough to place at all."""
+    if trade_value < MIN_TRADE_VALUE:
+        return False
+    fee = _estimate_fee(ticker)
+    return (fee / trade_value) <= MAX_FEE_RATIO
+
+# ---------------------------------------------------------------------------
+# Fundamentals cache -- yfinance fundamentals are slow to fetch one ticker at
+# a time and change slowly (quarterly), so cache them the same way factors.py
+# caches the momentum portfolio series and factor_data.py caches Fama-French:
+# a pickle file, calendar-day staleness check, safe fallback on any corrupt
+# or missing cache, never persisted as an empty result.
+# ---------------------------------------------------------------------------
+
+def _load_fundamentals_cache(path=FUNDAMENTALS_CACHE_FILE):
+    if not path.exists():
+        return None
+    try:
+        with open(path, "rb") as f:
+            cache = pickle.load(f)
+        if "computed_on" not in cache or "fundamentals_by_ticker" not in cache:
+            return None
+        return cache
+    except Exception:
+        return None
+
+
+def _save_fundamentals_cache(fundamentals_by_ticker, as_of_date, path=FUNDAMENTALS_CACHE_FILE):
+    if not fundamentals_by_ticker:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        pickle.dump({"computed_on": as_of_date, "fundamentals_by_ticker": fundamentals_by_ticker}, f)
+
+
+def get_fundamentals_cached(tickers, as_of_date, cache_path=FUNDAMENTALS_CACHE_FILE,
+                             max_staleness_days=FUNDAMENTALS_CACHE_MAX_STALENESS_DAYS,
+                             force_refresh=False):
+    """Returns {ticker: Fundamentals}. Reuses the cache in full if it's
+    fresh enough AND already covers every requested ticker; otherwise
+    refetches only the tickers missing or added since the cache was built
+    (a universe change shouldn't force refetching everyone), stamping the
+    cache with today's date either way."""
+    cache = None if force_refresh else _load_fundamentals_cache(cache_path)
+    cached_by_ticker = {}
+    cache_is_fresh = False
+
+    if cache is not None:
+        computed_on = datetime.date.fromisoformat(cache["computed_on"])
+        today = datetime.date.fromisoformat(as_of_date)
+        cache_is_fresh = (today - computed_on).days <= max_staleness_days
+        cached_by_ticker = cache["fundamentals_by_ticker"]
+
+    result = {}
+    to_fetch = []
+    for ticker in tickers:
+        if cache_is_fresh and ticker in cached_by_ticker:
+            result[ticker] = cached_by_ticker[ticker]
+        else:
+            to_fetch.append(ticker)
+
+    for ticker in to_fetch:
+        try:
+            result[ticker] = fetch_fundamentals(ticker)
+        except Exception as e:
+            print(f"  Skipping fundamentals for {ticker}: {e}")
+
+    _save_fundamentals_cache(result, as_of_date, cache_path)
+    return result
+
+
+def _blended_market_returns(benchmarks: dict) -> pd.Series:
+    """0.5*Europe + 0.5*Global daily returns, aligned on their common
+    trading days (inner join) -- the single 'market' series the momentum
+    crash indicator and the regime model both consume."""
+    closes = pd.concat(
+        {name: df["Close"] for name, df in benchmarks.items()},
+        axis=1, join="inner",
+    )
+    daily_returns = closes.pct_change().dropna(how="all")
+    return daily_returns.mean(axis=1)
+
+
+def _current_price(price_data, ticker):
+    df = price_data.get(ticker)
+    if df is None or len(df) == 0:
+        return None
+    return float(df["Close"].iloc[-1])
+
+
+# ---------------------------------------------------------------------------
+# Pure trade-decision logic -- deliberately separated from run()'s I/O
+# (network calls, input() prompt, state mutation) so it can be unit tested
+# against synthetic price_data/weights/portfolio state without touching
+# yfinance or stdin. run() calls these, then applies the results.
+# ---------------------------------------------------------------------------
+
+def compute_exits(held, target_tickers, positions_by_ticker, price_data):
+    """Tickers held but no longer in the target membership -> sell in full.
+    Returns (exits, skipped_no_price)."""
+    exits = []
+    skipped = []
+    for ticker in sorted(held - target_tickers):
+        exit_price = _current_price(price_data, ticker)
+        if exit_price is None:
+            skipped.append(ticker)
+            continue
+        position = positions_by_ticker[ticker]
+        exits.append({
+            "ticker": ticker,
+            "shares": position["shares"],
+            "exit_price": exit_price,
+            "proceeds": round(exit_price * position["shares"], 2),
+        })
+    return exits, skipped
+
+
+def compute_new_buy_candidates(target_tickers, held, weights, sectors, price_data, portfolio_value):
+    """Tickers newly entering the target membership (not currently held),
+    sized off their full target weight. Returns (candidates, skipped),
+    sorted highest target weight first. A candidate whose sizing rounds
+    down to zero shares, or whose trade value isn't large enough to clear
+    the transaction-cost filter, is reported in `skipped`, not silently
+    dropped."""
+    candidates = []
+    skipped = []
+    for ticker in sorted(target_tickers - held):
+        price = _current_price(price_data, ticker)
+        if price is None or price <= 0:
+            skipped.append(f"{ticker} (no current price data)")
+            continue
+        weight = float(weights[ticker])
+        shares = int((weight * portfolio_value) // price)
+        if shares < 1:
+            skipped.append(f"{ticker} (target allocation too small for one share)")
+            continue
+        cost = shares * price
+        if not _passes_cost_filter(ticker, cost):
+            skipped.append(f"{ticker} (trade value {cost:.2f} too small relative to est. fee "
+                            f"{_estimate_fee(ticker):.2f} -- not cost-effective)")
+            continue
+        candidates.append({
+            "kind": "new",
+            "ticker": ticker,
+            "sector": sectors.get(ticker, "Unknown"),
+            "weight": weight,
+            "price": price,
+            "shares": shares,
+            "cost": cost,
+        })
+    candidates.sort(key=lambda c: c["weight"], reverse=True)
+    return candidates, skipped
+
+
+def compute_trims(held, target_tickers, weights, price_data, positions_by_ticker, portfolio_value):
+    """Held tickers still in the target membership whose target weight now
+    implies FEWER shares than currently held -- trimmed down immediately
+    and unconditionally (freeing cash is never gated), UNLESS the trim
+    itself is too small to clear the transaction-cost filter, in which
+    case the position is left at its current size for this cycle. Returns
+    (trims, skipped); each trim carries the ticker's new target_shares for
+    resize_position to apply. `skipped` entries are full descriptive
+    strings (no-price-data or cost-filtered), not bare tickers."""
+    trims = []
+    skipped = []
+    for ticker in sorted(held & target_tickers):
+        price = _current_price(price_data, ticker)
+        if price is None or price <= 0:
+            skipped.append(f"{ticker} (no current price data)")
+            continue
+        weight = float(weights[ticker])
+        current_shares = positions_by_ticker[ticker]["shares"]
+        target_shares = int((weight * portfolio_value) // price)
+        if target_shares < current_shares:
+            shares_sold = current_shares - target_shares
+            proceeds = round(shares_sold * price, 2)
+            if not _passes_cost_filter(ticker, proceeds):
+                skipped.append(f"{ticker} (trim proceeds {proceeds:.2f} too small relative to est. fee "
+                                f"{_estimate_fee(ticker):.2f} -- left at current size)")
+                continue
+            trims.append({
+                "ticker": ticker,
+                "price": price,
+                "target_shares": target_shares,
+                "shares_sold": shares_sold,
+                "proceeds": proceeds,
+            })
+    return trims, skipped
+
+
+def compute_topup_candidates(held, target_tickers, weights, price_data, positions_by_ticker, portfolio_value):
+    """Held tickers still in the target membership whose target weight now
+    implies MORE shares than currently held -- candidates to add to,
+    competing for cash on the same priority footing as brand-new entries.
+    Returns (candidates, skipped), sorted highest target weight first."""
+    candidates = []
+    skipped = []
+    for ticker in sorted(held & target_tickers):
+        price = _current_price(price_data, ticker)
+        if price is None or price <= 0:
+            continue
+        weight = float(weights[ticker])
+        current_shares = positions_by_ticker[ticker]["shares"]
+        target_shares = int((weight * portfolio_value) // price)
+        shares_to_add = target_shares - current_shares
+        if shares_to_add >= 1:
+            cost = shares_to_add * price
+            if not _passes_cost_filter(ticker, cost):
+                skipped.append(f"{ticker} (top-up value {cost:.2f} too small relative to est. fee "
+                                f"{_estimate_fee(ticker):.2f} -- not cost-effective)")
+                continue
+            candidates.append({
+                "kind": "topup",
+                "ticker": ticker,
+                "weight": weight,
+                "price": price,
+                "shares": shares_to_add,
+                "cost": cost,
+                "target_shares": target_shares,
+            })
+    candidates.sort(key=lambda c: c["weight"], reverse=True)
+    return candidates, skipped
+
+
+def allocate_trades(candidates, portfolio_value, available_cash, cash_reserve_pct):
+    """Walks a combined, priority-ordered list of 'new' and 'topup'
+    candidates (each already sized, with precomputed shares/cost),
+    filling each while enough cash remains above the reserve floor. A
+    candidate that doesn't fit is skipped, not blocking -- smaller
+    candidates later in the list are still attempted. Returns
+    (to_execute, skipped_reasons); does NOT mutate any state -- the
+    caller applies add_position (kind='new') or resize_position
+    (kind='topup', target_shares) for each entry in to_execute, in order."""
+    min_cash_reserve = cash_reserve_pct * portfolio_value
+    running_cash = available_cash
+    to_execute = []
+    skipped = []
+    for c in candidates:
+        if running_cash - c["cost"] < min_cash_reserve:
+            skipped.append(f"{c['ticker']} ({c['kind']}, insufficient cash under reserve floor)")
+            continue
+        to_execute.append(c)
+        running_cash -= c["cost"]
+    return to_execute, skipped
+
+
+def run(scenario, force_refresh_fundamentals=False):
+    as_of_date = datetime.date.today().isoformat()
+
+    portfolio_state = load_portfolio(scenario)
+    held = held_tickers(portfolio_state)
+    print(f"Profile 3 portfolio ({scenario}): cash={portfolio_state['cash']:.2f}, "
+          f"invested={total_invested(portfolio_state):.2f}, open positions={position_count(portfolio_state)}")
+
+    universe = load_latest_universe()
+    all_tickers = list(set(universe["europe"] + universe["global"]))
+    sectors = universe.get("sectors", {})
+    download_list = sorted(set(all_tickers) | held)
+
+    print(f"\nDownloading price history for {len(download_list)} tickers "
+          f"({PRICE_LOOKBACK_DAYS}-day lookback)...")
+    price_data = get_price_history(download_list, min_lookback_days=PRICE_LOOKBACK_DAYS)
+    benchmarks = get_benchmark_history(BENCHMARKS, min_lookback_days=BENCHMARK_LOOKBACK_DAYS_P3)
+    market_returns = _blended_market_returns(benchmarks)
+
+    print(f"Fetching fundamentals ({'forced refresh' if force_refresh_fundamentals else 'cache-aware'})...")
+    fundamentals_by_ticker = get_fundamentals_cached(
+        download_list, as_of_date, force_refresh=force_refresh_fundamentals,
+    )
+
+    sleeve_state = load_sleeve_state()
+    regime_state = load_regime_state()
+
+    print("\nRunning factor sleeves...")
+    updated_sleeve_state, sleeve_diagnostics = run_sleeves(
+        fundamentals_by_ticker, price_data, market_returns, as_of_date, state=sleeve_state,
+    )
+    for name in SLEEVE_NAMES:
+        diag = sleeve_diagnostics[name]
+        status = "rebalanced" if diag["rebalanced"] else "unchanged"
+        print(f"  {name}: {status}")
+        if diag["rebalanced"] and diag["extra"]:
+            print(f"    extra: {diag['extra']}")
+
+    combined = combine_sleeves(updated_sleeve_state)
+    print(f"\nCombined membership: {len(combined)} ticker(s)")
+
+    print("Sizing (regime-aware HRP)...")
+    weights, updated_regime_state, sizing_diagnostics = size_portfolio(
+        combined, price_data, regime_state=regime_state, as_of_date=as_of_date,
+    )
+    weights = pd.Series(weights, dtype=float)
+    if sizing_diagnostics.get("note"):
+        print(f"  note: {sizing_diagnostics['note']}")
+    if sizing_diagnostics.get("fallback_used"):
+        print("  (regime-aware covariance unavailable this cycle -- fell back to plain static covariance)")
+
+    print("\nRunning sanity-check reflection (if any sleeve rebalanced)...")
+    reflection_result = maybe_reflect(
+        sleeve_diagnostics, sleeve_state, updated_sleeve_state, as_of_date,
+    )
+    if reflection_result is None:
+        print("  No sleeve rebalanced this cycle -- reflection not triggered.")
+    else:
+        print(f"  STATUS: {reflection_result['status']}")
+        if reflection_result["status"] != STATUS_OK:
+            print("  *** Reflection raised a concern -- review before committing ***")
+            for concern in reflection_result.get("concerns", []):
+                print(f"    - {concern}")
+            print(f"  note: {reflection_result.get('note', '')}")
+
+    # ---- Diff target weights against current holdings ----
+    portfolio_value = portfolio_state["cash"] + total_invested(portfolio_state)
+    positions_by_ticker = {p["ticker"]: p for p in portfolio_state["positions"]}
+    target_tickers = set(weights.index)
+
+    exits, skipped_exits = compute_exits(held, target_tickers, positions_by_ticker, price_data)
+    for ticker in skipped_exits:
+        print(f"  Skipping exit for {ticker}: no current price data")
+
+    trims, skipped_trims = compute_trims(
+        held, target_tickers, weights, price_data, positions_by_ticker, portfolio_value,
+    )
+    for reason in skipped_trims:
+        print(f"  Skipping trim for {reason}")
+
+    new_candidates, skipped_new = compute_new_buy_candidates(
+        target_tickers, held, weights, sectors, price_data, portfolio_value,
+    )
+    for reason in skipped_new:
+        print(f"  Skipping new buy candidate {reason}")
+
+    topup_candidates, skipped_topups = compute_topup_candidates(
+        held, target_tickers, weights, price_data, positions_by_ticker, portfolio_value,
+    )
+    for reason in skipped_topups:
+        print(f"  Skipping top-up candidate {reason}")
+
+    print(f"\n{len(exits)} exit(s), {len(trims)} trim(s), {len(new_candidates)} new buy candidate(s), "
+          f"{len(topup_candidates)} top-up candidate(s) (new+top-up prioritized by target weight).")
+
+    # Exits, then trims -- both always free cash before anything is spent,
+    # auto-approved same as every other profile (the single commit/discard
+    # gate at the end is the actual approval point). Trims are never gated
+    # by the cash reserve: shrinking a position can't make cash go negative.
+    for e in exits:
+        print(f"  SELL {e['ticker']}: {e['shares']} shares @ {e['exit_price']:.2f} "
+              f"(proceeds ~{e['proceeds']:.2f})")
+        remove_position(portfolio_state, e["ticker"], e["exit_price"])
+
+    for t in trims:
+        print(f"  TRIM {t['ticker']}: sell {t['shares_sold']} shares @ {t['price']:.2f} "
+              f"(proceeds ~{t['proceeds']:.2f}, down to {t['target_shares']} shares)")
+        resize_position(portfolio_state, t["ticker"], t["target_shares"], t["price"])
+
+    combined_candidates = sorted(new_candidates + topup_candidates, key=lambda c: c["weight"], reverse=True)
+    to_execute, skipped_allocation = allocate_trades(
+        combined_candidates, portfolio_value, portfolio_state["cash"], CASH_RESERVE_PCT,
+    )
+
+    buys_executed = []
+    topups_executed = []
+    for c in to_execute:
+        if c["kind"] == "new":
+            print(f"  BUY {c['ticker']} (weight={c['weight']:.3f}): {c['shares']} shares @ "
+                  f"{c['price']:.2f} = {c['cost']:.2f}")
+            add_position(
+                portfolio_state, ticker=c["ticker"], sector=c["sector"],
+                entry_date=as_of_date, entry_price=c["price"], shares=c["shares"],
+            )
+            buys_executed.append(f"**{c['ticker']}** -- {c['shares']} shares @ {c['price']:.2f} "
+                                  f"(target weight {c['weight']:.3f})")
+        else:  # topup
+            print(f"  TOP UP {c['ticker']} (weight={c['weight']:.3f}): +{c['shares']} shares @ "
+                  f"{c['price']:.2f} = {c['cost']:.2f} (up to {c['target_shares']} shares)")
+            resize_position(portfolio_state, c["ticker"], c["target_shares"], c["price"])
+            topups_executed.append(f"**{c['ticker']}** -- +{c['shares']} shares @ {c['price']:.2f} "
+                                    f"(now {c['target_shares']} shares, target weight {c['weight']:.3f})")
+
+    if skipped_allocation:
+        print("\nSkipped trade(s) (cash reserve floor):")
+        for s in skipped_allocation:
+            print(f"  {s}")
+
+    unchanged = (held & target_tickers) - {t["ticker"] for t in trims} - {c["ticker"] for c in topup_candidates}
+    if unchanged:
+        print(f"\n{len(unchanged)} position(s) already at target size -- unchanged.")
+
+    print("\nCommit this cycle's transactions to the saved portfolio state? (y/n):")
+    choice = input("> ").strip().lower()
+    if choice == "y":
+        save_portfolio(portfolio_state, scenario)
+        log_daily_snapshot(portfolio_state, scenario, as_of=as_of_date)
+        save_sleeve_state(updated_sleeve_state)
+        save_regime_state(updated_regime_state)
+
+        vault_lines = ["## Sleeve activity"]
+        for name in SLEEVE_NAMES:
+            diag = sleeve_diagnostics[name]
+            vault_lines.append(f"- **{name}**: {'rebalanced' if diag['rebalanced'] else 'unchanged'}"
+                                + (f" -- {diag['extra']}" if diag["rebalanced"] and diag["extra"] else ""))
+
+        vault_lines.append("\n## Sizing")
+        if sizing_diagnostics.get("note"):
+            vault_lines.append(f"- {sizing_diagnostics['note']}")
+        if sizing_diagnostics.get("fallback_used"):
+            vault_lines.append("- Regime-aware covariance unavailable -- used plain static covariance fallback.")
+
+        vault_lines.append("\n## Reflection")
+        if reflection_result is None:
+            vault_lines.append("- Not triggered (no sleeve rebalanced this cycle).")
+        else:
+            vault_lines.append(f"- STATUS: {reflection_result['status']}")
+            for concern in reflection_result.get("concerns", []):
+                vault_lines.append(f"  - {concern}")
+            if reflection_result.get("note"):
+                vault_lines.append(f"- {reflection_result['note']}")
+
+        vault_lines.append("\n## Actions taken")
+        if exits:
+            vault_lines.append("**Sold (full exit):**")
+            for e in exits:
+                vault_lines.append(f"- **{e['ticker']}** -- {e['shares']} shares @ {e['exit_price']:.2f}")
+        if trims:
+            vault_lines.append("**Trimmed:**")
+            for t in trims:
+                vault_lines.append(f"- **{t['ticker']}** -- sold {t['shares_sold']} shares @ {t['price']:.2f} "
+                                    f"(down to {t['target_shares']} shares)")
+        if buys_executed:
+            vault_lines.append("**Bought (new):**")
+            for line in buys_executed:
+                vault_lines.append(f"- {line}")
+        if topups_executed:
+            vault_lines.append("**Topped up:**")
+            for line in topups_executed:
+                vault_lines.append(f"- {line}")
+        if not exits and not trims and not buys_executed and not topups_executed:
+            vault_lines.append("No transactions this cycle.")
+
+        write_vault_log(scenario, PROFILE_NAME, vault_lines, portfolio_state, as_of=as_of_date)
+        print("Committed -- portfolio state, sleeve/regime state, daily log, and vault note updated.")
+    else:
+        print("Discarded -- this was a test run, nothing was saved (sleeve/regime state unchanged).")
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    run(args.scenario, force_refresh_fundamentals=args.force_refresh_fundamentals)

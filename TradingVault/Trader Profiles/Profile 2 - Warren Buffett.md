@@ -1,3 +1,4 @@
+# Profile 2 — Warren Buffett (Value / Business-Owner Mindset)
 
 ## Identity
 
@@ -22,18 +23,17 @@ Note: the above is written in our own words as a faithful paraphrase of Warren B
 - Geopolitical/macro news, filtered through "does this change the business's long-run earning power," not through sentiment/momentum.
 - Explicitly NOT: ADX, RSI, MACD, short-term trend signals — this profile is intentionally indifferent to timing.
 
-## Engineering dependencies (not yet built)
+## Implementation
 
-Three things this profile needs that don't exist in the project yet:
-
-1. **Fundamentals data source** — `price_cache.py` only ever pulled OHLC prices. Needs P/E, P/B, ROE, debt/equity, FCF, earnings history per ticker (yfinance's `Ticker.info`/`.financials` can get some of this, with real reliability caveats, or a dedicated fundamentals API).
-2. **A programmatic news feed** — the engine has never touched news. Running unattended and daily (like `daily_runner.py`) means a news API wired into the script itself, not ad-hoc web search in a chat session.
-3. **LLM-calling infrastructure inside the script** — "automatic like daily_runner" means the Python script calls an LLM (Anthropic API, with a key and real per-call cost) to get Buffett's judgment each day. This is a new category of dependency for a project that's otherwise 100% deterministic, free Python.
+Fully implemented and live as of 2026-12-02 — see [[session-recap-2026-12-02]] for the build details: fundamentals + news ingestion (`core/fundamentals.py`, `core/news_feed.py`), a zero-token fundamentals screener (`profiles/profile_2_screener.py`), the LLM evaluation step itself with real held/not-held position context (`profiles/profile_2_buffett.py`), and the weekly runner that ties it together (`profiles/profile_2_runner.py`). Runs on two scenarios: `profile2_fresh` (clean start) and `profile2_holdings` (seeded from real DEGIRO holdings). The three engineering dependencies that once blocked this (a fundamentals data source, a programmatic news feed, LLM-calling infrastructure) are all resolved — see [[development-backlog]] item 3b for remaining open design questions (position-cap handling for `profile2_holdings`, cost-basis accuracy).
 
 ## Validation limitation (important, flagged honestly)
 
-Profile 1 got a real 15-year backtest because its rules are deterministic — same input, same output, every time. Profile 2 can't be validated the same way: there's no good point-in-time historical news feed to replay, and an LLM's judgment on identical inputs isn't guaranteed stable run to run. Profile 2 will be a **live, forward-only experiment**, not a backtested strategy. Worth saying explicitly in any writeup — it's an honest and interesting distinction (systematic/backtestable vs. discretionary/LLM-judgment), not a weakness to hide.
+Profile 1 got a real 15-year backtest because its rules are deterministic — same input, same output, every time. Profile 2 can't be validated the same way: there's no good point-in-time historical news feed to replay, and an LLM's judgment on identical inputs isn't guaranteed stable run to run. Profile 2 is a **live, forward-only experiment**, not a backtested strategy. Worth saying explicitly in any writeup — it's an honest and interesting distinction (systematic/backtestable vs. discretionary/LLM-judgment), not a weakness to hide.
+
+Related notes: [[Profile 1 - Trend Momentum]], [[development-backlog]]
 
 ## Revision history
 
-- 2026-12-02: personality/principles drafted, structure decided, status set to "concept only." Engineering (fundamentals source, news source, LLM automation) deliberately deferred and scoped out separately.
+- 2026-12-02: personality/principles drafted, structure decided.
+- 2026-12-02 (later): fully implemented and running live — see [[session-recap-2026-12-02]].

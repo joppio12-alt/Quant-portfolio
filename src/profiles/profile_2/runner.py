@@ -33,8 +33,8 @@ from core.portfolio import (
 from core.price_cache import get_price_history
 from core.daily_runner import load_latest_universe, log_daily_snapshot
 from core.vault_log import write_vault_log
-from profiles.profile_2_screener import screen_tickers
-from profiles.profile_2_buffett import evaluate_ticker, load_persona
+from profiles.profile_2.screener import screen_tickers
+from profiles.profile_2.strategy import evaluate_ticker, load_persona
 
 MAX_POSITIONS = 6
 CASH_RESERVE_PCT = 0.25
@@ -173,7 +173,7 @@ def run(scenario):
         if not sells_executed and not buys_executed:
             vault_lines.append("No transactions this cycle.")
 
-        write_vault_log(scenario, "Profile 2 (Buffett)", vault_lines)
+        write_vault_log(scenario, "Profile 2 (Buffett)", vault_lines, portfolio_state)
         print("Committed -- portfolio state, daily log, and vault note updated.")
     else:
         print("Discarded -- this was a test run, nothing was saved.")

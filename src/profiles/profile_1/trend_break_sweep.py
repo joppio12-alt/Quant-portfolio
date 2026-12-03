@@ -22,7 +22,7 @@ import datetime
 
 from core.backtester import load_backtest_data, replay, summarize, exit_reason_breakdown, WARMUP_BUFFER_DAYS
 from core.daily_runner import ROTATION_SCORE_MARGIN
-from profiles.profile_1_trend_momentum import PROFILE_1_CONFIG
+from profiles.profile_1.strategy import PROFILE_1_CONFIG
 
 END = datetime.date(2026, 11, 26)
 START = END - datetime.timedelta(days=365 * 15)

@@ -5,6 +5,20 @@ how much capital / how many positions sit in each sector. Supports
 multiple independent scenarios via separate state files -- "zero" is
 the clean-start one we're building first; a "live" one seeded with
 real holdings can be added the same way later.
+
+Position sizing operations:
+- add_position / remove_position: open or fully close a position in one
+  shot. Used by Profile 1 and Profile 2, which never partially resize --
+  every entry is a fresh position, every exit is a full exit.
+- add_to_position / trim_position / resize_position: partially grow or
+  shrink an EXISTING position without closing it. Used by Profile 3,
+  whose target-weight rebalancing needs to adjust a held position's size
+  rather than only ever fully entering or exiting it. These update
+  "entry_price" to the running weighted-average cost basis per share
+  (not the original fill price) and leave "entry_date" at the position's
+  original open date -- only add_position/remove_position touch
+  entry_date. Profile 1's exit logic and rotation never call these, so
+  its stop/ATR/holding-period calculations are unaffected.
 """
 
 import json
@@ -60,6 +74,13 @@ def held_tickers(state: dict) -> set:
     return {p["ticker"] for p in state["positions"]}
 
 
+def _find_position(state: dict, ticker: str) -> dict:
+    position = next((p for p in state["positions"] if p["ticker"] == ticker), None)
+    if position is None:
+        raise ValueError(f"No open position for {ticker}")
+    return position
+
+
 def add_position(state: dict, ticker: str, sector: str, entry_date: str,
                   entry_price: float, shares: int, stop_price: float = None,
                   track: str = None, atr_at_entry: float = None) -> dict:
@@ -88,13 +109,70 @@ def update_highest_close(state: dict, ticker: str, highest_close: float) -> dict
 
 
 def remove_position(state: dict, ticker: str, exit_price: float) -> dict:
-    position = next((p for p in state["positions"] if p["ticker"] == ticker), None)
-    if position is None:
-        raise ValueError(f"No open position for {ticker}")
+    position = _find_position(state, ticker)
     proceeds = position["shares"] * exit_price
     state["cash"] += proceeds
     state["positions"] = [p for p in state["positions"] if p["ticker"] != ticker]
     return state
+
+
+def add_to_position(state: dict, ticker: str, additional_shares: int, price: float) -> dict:
+    """Grows an existing position by `additional_shares` bought at `price`.
+    Recomputes entry_price as the new weighted-average cost per share;
+    entry_date, stop_price, track, atr_at_entry and highest_close are left
+    untouched. Raises if additional_shares isn't positive or no position
+    is open for ticker -- use add_position to open a brand-new position."""
+    if additional_shares <= 0:
+        raise ValueError(f"additional_shares must be positive, got {additional_shares}")
+    position = _find_position(state, ticker)
+    additional_cost = additional_shares * price
+    position["shares"] += additional_shares
+    position["cost"] += additional_cost
+    position["entry_price"] = position["cost"] / position["shares"]
+    state["cash"] -= additional_cost
+    return state
+
+
+def trim_position(state: dict, ticker: str, shares_to_sell: int, price: float) -> dict:
+    """Shrinks an existing position by `shares_to_sell` at `price`,
+    reducing its cost basis proportionally so entry_price (the weighted-
+    average cost per share) is unchanged by the trim. Raises if
+    shares_to_sell isn't positive, is >= the position's current shares
+    (use remove_position for a full exit), or no position is open for
+    ticker."""
+    if shares_to_sell <= 0:
+        raise ValueError(f"shares_to_sell must be positive, got {shares_to_sell}")
+    position = _find_position(state, ticker)
+    if shares_to_sell >= position["shares"]:
+        raise ValueError(
+            f"shares_to_sell ({shares_to_sell}) >= current shares ({position['shares']}) "
+            f"for {ticker} -- use remove_position for a full exit"
+        )
+    avg_cost_per_share = position["cost"] / position["shares"]
+    proceeds = shares_to_sell * price
+    position["cost"] -= shares_to_sell * avg_cost_per_share
+    position["shares"] -= shares_to_sell
+    state["cash"] += proceeds
+    return state
+
+
+def resize_position(state: dict, ticker: str, target_shares: int, price: float) -> dict:
+    """Convenience wrapper that moves an existing position's share count
+    to target_shares at `price`, choosing add_to_position, trim_position,
+    or (if target_shares <= 0) remove_position as needed. A no-op if
+    target_shares already equals the current share count. Raises if no
+    position is open for ticker -- this never opens a new position."""
+    position = _find_position(state, ticker)
+    current_shares = position["shares"]
+    target_shares = max(0, target_shares)
+
+    if target_shares == current_shares:
+        return state
+    if target_shares <= 0:
+        return remove_position(state, ticker, price)
+    if target_shares > current_shares:
+        return add_to_position(state, ticker, target_shares - current_shares, price)
+    return trim_position(state, ticker, current_shares - target_shares, price)
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ import datetime
 
 from core.backtester import load_backtest_data, replay, summarize
 from core.daily_runner import MAX_POSITIONS, CASH_RESERVE_PCT, MIN_ADX, MIN_HOLDING_DAYS_FOR_ROTATION, ROTATION_SCORE_MARGIN
-from profiles.profile_1_trend_momentum import PROFILE_1_CONFIG
+from profiles.profile_1.strategy import PROFILE_1_CONFIG
 
 END_DATE = datetime.date(2026, 11, 26)  # pinned -- same reference date as backtester.py's confirmed baseline
 TOTAL_YEARS = 15
