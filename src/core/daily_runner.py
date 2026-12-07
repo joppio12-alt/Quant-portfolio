@@ -11,7 +11,8 @@ from core.signals import add_indicators, add_relative_strength
 from core.risk import add_position_size
 from core.portfolio import (
     load_portfolio, position_count, sector_counts, total_invested,
-    held_tickers, add_position, remove_position, save_portfolio,
+    held_tickers, add_position, remove_position, add_to_position, save_portfolio,
+    current_value, unrealized_pnl,
 )
 from core.price_cache import get_price_history, get_benchmark_history
 
@@ -115,6 +116,10 @@ def confirm_and_execute_exits(exit_candidates: list, portfolio_state: dict, scen
 
 
 def find_candidates(universe: dict, price_data: dict, benchmarks: dict, portfolio_value: float, add_entry_signal) -> list:
+    """Scans EVERY downloaded ticker for a fresh entry signal, regardless
+    of whether it's currently held -- a held ticker whose signal fires
+    again is a pyramid candidate, not a new position, and select_shortlist
+    is what tells the two apart (held vs. not), not this function."""
     europe_set = set(universe["europe"])
     sectors = universe.get("sectors", {})
     candidates = []
@@ -181,6 +186,28 @@ def score_candidates(candidates: list) -> tuple:
 
 def select_shortlist(ranked_candidates: list, portfolio_state: dict, portfolio_value: float,
                       max_positions: int = MAX_POSITIONS, cash_reserve_pct: float = CASH_RESERVE_PCT) -> tuple:
+    """Walks ranked_candidates once, in score order, routing each into
+    exactly one bucket -- never double-booking cash between them:
+
+    - already held, fresh re-confirmed entry signal -> PYRAMID candidate
+      (adds to the existing position via add_to_position). Exempt from
+      max_positions and the sector cap: adding to a name you already
+      hold never opens a new slot or changes sector exposure count. No
+      cap on how many times one position can be pyramided -- each add
+      is independently risk-sized off current portfolio value (same
+      ATR-based formula as a brand-new entry, via add_position_size),
+      so the cash-reserve floor is what ultimately throttles growth,
+      the same way it throttles everything else here.
+    - not held, room available under max_positions/sector cap/cash
+      reserve -> shortlist (brand-new entry), same gating as before
+      this change.
+    - not held, no room -> blocked (eligible for the rotation check).
+      A pyramid candidate that doesn't currently fit under the cash
+      reserve is silently skipped, not "blocked" -- rotation swaps a
+      weak HELD position for a new one, which isn't a meaningful
+      concept for a ticker that's already held.
+
+    Returns (shortlist, pyramid_candidates, blocked)."""
     already_held = held_tickers(portfolio_state)
     running_count = position_count(portfolio_state)
     running_sector_counts = dict(sector_counts(portfolio_state))
@@ -188,9 +215,14 @@ def select_shortlist(ranked_candidates: list, portfolio_state: dict, portfolio_v
     min_cash_reserve = cash_reserve_pct * portfolio_value
 
     shortlist = []
+    pyramid_candidates = []
     blocked = []
     for c in ranked_candidates:
         if c["ticker"] in already_held:
+            if running_cash - c["cost"] < min_cash_reserve:
+                continue
+            pyramid_candidates.append(c)
+            running_cash -= c["cost"]
             continue
         if running_count >= max_positions:
             blocked.append(c)
@@ -208,7 +240,7 @@ def select_shortlist(ranked_candidates: list, portfolio_state: dict, portfolio_v
         running_count = hypothetical_count
         running_sector_counts[c["sector"]] = current_sector_count + 1
         running_cash -= c["cost"]
-    return shortlist, blocked
+    return shortlist, pyramid_candidates, blocked
 
 
 def confirm_and_record(shortlist: list, portfolio_state: dict, scenario: str = SCENARIO) -> dict:
@@ -231,6 +263,26 @@ def confirm_and_record(shortlist: list, portfolio_state: dict, scenario: str = S
             )
             print(f"Recorded entry: {c['ticker']}")
 
+    return portfolio_state
+
+
+def confirm_and_pyramid(pyramid_candidates: list, portfolio_state: dict, scenario: str = SCENARIO) -> dict:
+    """Adds to an existing position on a fresh re-confirmed entry signal.
+    Deliberately uses add_to_position (not add_position): it grows
+    shares and recomputes entry_price as the weighted-average cost
+    basis, but leaves entry_date, stop_price, atr_at_entry, and
+    highest_close untouched -- check_exit never reads stop_price at
+    all, and keeping atr_at_entry anchored to the ORIGINAL entry means
+    the trailing-stop distance stays based on the volatility measured
+    at the position's true first entry, not reset by a later add."""
+    print(f"\nAdding to {len(pyramid_candidates)} existing position(s) on a fresh "
+          f"re-confirmed signal (auto-approved):")
+    for c in pyramid_candidates:
+        position = next(p for p in portfolio_state["positions"] if p["ticker"] == c["ticker"])
+        shares_before = position["shares"]
+        add_to_position(portfolio_state, c["ticker"], c["shares"], c["close"])
+        print(f"Added to {c['ticker']}: +{c['shares']} shares @ {c['close']} "
+              f"(now {shares_before + c['shares']} shares)")
     return portfolio_state
 
 
@@ -315,44 +367,64 @@ def confirm_and_execute_rotation(rotation: dict, portfolio_state: dict, scenario
     return portfolio_state
 
 
-def log_daily_snapshot(portfolio_state: dict, scenario: str, as_of: str = None) -> None:
+def log_daily_snapshot(portfolio_state: dict, scenario: str, as_of: str = None, price_data: dict = None) -> None:
     """Appends one row per day to a running CSV log, so the portfolio's
     day-by-day history survives even though save_portfolio() only ever
     keeps the latest state. This is what the eventual equity curve /
     report gets built from -- call it once per run, after the day's
     decisions are made, regardless of whether anything happened.
     Idempotent per date: re-running and re-committing on the same day
-    overwrites that day's row instead of duplicating it."""
+    overwrites that day's row instead of duplicating it.
+
+    `price_data` (ticker -> OHLC DataFrame), when passed, marks every
+    open position to its current price so `market_value` and
+    `unrealized_pnl` are real mark-to-market figures. `portfolio_value`
+    is kept as the cash+cost-basis total for backward compatibility with
+    existing log rows -- it is NOT the portfolio's real value, just the
+    original accounting figure. Without price_data, market_value and
+    unrealized_pnl fall back to cost basis / 0.0 -- callers should
+    always pass price_data when they have it, which is every real run.
+
+    Uses DictReader/DictWriter so adding new columns (as done here) never
+    corrupts old rows: any row written before this change simply gets
+    blank values for the new columns when rewritten, rather than the
+    file becoming unreadable or column-misaligned."""
     as_of = as_of or datetime.date.today().isoformat()
     log_path = DATA_DIR / f"daily_log_{scenario}.csv"
+
+    fieldnames = ["date", "cash", "invested", "portfolio_value",
+                  "market_value", "unrealized_pnl", "open_positions"]
 
     rows = []
     if log_path.exists():
         with open(log_path, "r", newline="") as f:
-            rows = list(csv.reader(f))
+            rows = list(csv.DictReader(f))
 
-    header = ["date", "cash", "invested", "portfolio_value", "open_positions"]
     invested = total_invested(portfolio_state)
-    new_row = [
-        as_of,
-        round(portfolio_state["cash"], 2),
-        round(invested, 2),
-        round(portfolio_state["cash"] + invested, 2),
-        position_count(portfolio_state),
-    ]
+    market_value_positions = current_value(portfolio_state, price_data)
+    pnl = market_value_positions - invested
+    cash = portfolio_state["cash"]
 
-    if not rows:
-        rows = [header, new_row]
+    new_row = {
+        "date": as_of,
+        "cash": round(cash, 2),
+        "invested": round(invested, 2),
+        "portfolio_value": round(cash + invested, 2),
+        "market_value": round(cash + market_value_positions, 2),
+        "unrealized_pnl": round(pnl, 2),
+        "open_positions": position_count(portfolio_state),
+    }
+
+    existing_dates = [r["date"] for r in rows]
+    if as_of in existing_dates:
+        rows[existing_dates.index(as_of)] = new_row
     else:
-        existing_dates = [r[0] for r in rows[1:]]
-        if as_of in existing_dates:
-            idx = existing_dates.index(as_of) + 1  # +1 for header offset
-            rows[idx] = [str(v) for v in new_row]
-        else:
-            rows.append(new_row)
+        rows.append(new_row)
 
     with open(log_path, "w", newline="") as f:
-        csv.writer(f).writerows(rows)
+        writer = csv.DictWriter(f, fieldnames=fieldnames, restval="", extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 if __name__ == "__main__":
@@ -375,8 +447,14 @@ if __name__ == "__main__":
     benchmarks = get_benchmark_history(BENCHMARKS, min_lookback_days=BENCHMARK_LOOKBACK_DAYS)
     print(f"Ready: {len(price_data)} tickers + {len(benchmarks)} benchmarks in {time.time() - start:.1f}s")
 
+    market_value_positions = current_value(portfolio_state, price_data)
+    print(f"Mark-to-market: positions worth {market_value_positions:.2f} "
+          f"(unrealized P&L: {unrealized_pnl(portfolio_state, price_data):+.2f}), "
+          f"total portfolio value {portfolio_state['cash'] + market_value_positions:.2f}")
+
     exit_candidates = []
     shortlist = []
+    pyramid_candidates = []
     rotation = None
 
     if portfolio_state["positions"]:
@@ -395,9 +473,11 @@ if __name__ == "__main__":
 
     if candidates:
         ranked, scoring_params = score_candidates(candidates)
-        shortlist, blocked = select_shortlist(ranked, portfolio_state, portfolio_value)
+        shortlist, pyramid_candidates, blocked = select_shortlist(ranked, portfolio_state, portfolio_value)
         if shortlist:
             portfolio_state = confirm_and_record(shortlist, portfolio_state, scenario)
+        if pyramid_candidates:
+            portfolio_state = confirm_and_pyramid(pyramid_candidates, portfolio_state, scenario)
         rotation = evaluate_rotation(blocked, portfolio_state, price_data, benchmarks, scoring_params, trading_days_held)
         if rotation:
             portfolio_state = confirm_and_execute_rotation(rotation, portfolio_state, scenario)
@@ -408,7 +488,7 @@ if __name__ == "__main__":
     choice = input("> ").strip().lower()
     if choice == "y":
         save_portfolio(portfolio_state, scenario)
-        log_daily_snapshot(portfolio_state, scenario)
+        log_daily_snapshot(portfolio_state, scenario, price_data=price_data)
 
         vault_lines = []
         if exit_candidates:
@@ -422,6 +502,12 @@ if __name__ == "__main__":
                 vault_lines.append(f"- **{c['ticker']}** ({c['sector']}, {c['track']}): "
                                     f"score={c['score']:.2f}, bought {c['shares']} shares @ {c['close']} "
                                     f"(stop {c['stop_price']})")
+        if pyramid_candidates:
+            vault_lines.append("## Pyramid adds (existing positions, fresh re-confirmed signal)")
+            for c in pyramid_candidates:
+                vault_lines.append(f"- **{c['ticker']}** ({c['sector']}, {c['track']}): "
+                                    f"score={c['score']:.2f}, added {c['shares']} shares @ {c['close']} "
+                                    f"(new stop {c['stop_price']})")
         if rotation:
             vault_lines.append("## Rotation")
             vault_lines.append(f"- Sold **{rotation['sell']['ticker']}** (score={rotation['sell_score']:.2f}), "
@@ -429,7 +515,7 @@ if __name__ == "__main__":
         if not vault_lines:
             vault_lines.append("No transactions today.")
 
-        write_vault_log(scenario, "Profile 1", vault_lines, portfolio_state)
+        write_vault_log(scenario, "Profile 1", vault_lines, portfolio_state, price_data=price_data)
         print("Committed -- portfolio state, daily log, and vault note updated.")
     else:
         print("Discarded -- this was a test run, nothing was saved.")

@@ -6,11 +6,11 @@ free, force-includes any currently-held Profile 2 positions (so exits
 aren't missed even if they wouldn't be newly flagged), runs the paid
 persona evaluation on that combined set -- giving held tickers their
 actual position context (shares, entry price/date, current price,
-unrealized %) so the model makes a real exit decision rather than
-reasoning as if it owns nothing -- and applies BUY/SELL decisions sized
-by the persona's own stated confidence, capped per position so no single
-new buy can swallow most of the portfolio in one trade. Ends with the
-same single commit/discard gate daily_runner.py uses.
+unrealized %) so the model makes a real position-management decision
+rather than reasoning as if it owns nothing -- and applies BUY/ADD/
+TRIM/SELL decisions sized mechanically from the persona's own stated
+confidence. Ends with the same single commit/discard gate
+daily_runner.py uses.
 
 Takes its own --scenario (e.g. profile2_fresh, profile2_holdings) via
 core/portfolio.py -- these must never collide with Profile 1's
@@ -20,6 +20,29 @@ On a committed run, also logs a daily snapshot (core.daily_runner.
 log_daily_snapshot) and a dated vault note with every evaluated
 ticker's full reasoning (core.vault_log.write_vault_log) -- never
 written on a discarded test run.
+
+Position-management decisions (2026-12-07): a held ticker can get ADD,
+HOLD, TRIM, or SELL (profiles/profile_2/strategy.py's build_user_prompt
+asks for this). The model only picks direction + confidence; how much
+an ADD/TRIM actually moves share count is entirely mechanical here, the
+same philosophy BUY sizing already used:
+
+- SELL and TRIM always execute unconditionally once triggered (never
+  cash-gated -- shrinking/closing a position can't make cash go
+  negative), same as every other profile's exits/trims. Low confidence
+  is treated as a no-op for both, same existing convention as SELL.
+- TRIM's target size is read off TRIM_TARGET_FRACTION by confidence --
+  high conviction erosion cuts deeper (down to ~50% of current shares),
+  medium cuts lighter (~75%) -- grounded in the persona's own margin-
+  of-safety principle (the trim reflects how much that protective
+  discount has narrowed, not a price-based stop).
+- ADD competes for the SAME limited cash pool as brand-new BUY
+  candidates (confidence-weighted, same as today), but is capped by
+  remaining room under MAX_POSITION_PCT of the position's TOTAL size
+  (not the full cap again on top of what's already held), and is
+  explicitly exempt from the MAX_POSITIONS position-count cap -- adding
+  to an existing name never opens a new slot, so it should never be
+  blocked by how many *other* positions are already open.
 """
 
 import argparse
@@ -28,7 +51,8 @@ import anthropic
 
 from core.portfolio import (
     load_portfolio, save_portfolio, held_tickers, total_invested,
-    position_count, add_position, remove_position,
+    position_count, add_position, remove_position, resize_position,
+    current_value, unrealized_pnl,
 )
 from core.price_cache import get_price_history
 from core.daily_runner import load_latest_universe, log_daily_snapshot
@@ -38,11 +62,16 @@ from profiles.profile_2.strategy import evaluate_ticker, load_persona
 
 MAX_POSITIONS = 6
 CASH_RESERVE_PCT = 0.25
-MAX_POSITION_PCT = 0.30  # no single new position may exceed 30% of total portfolio value in one
-                          # purchase -- mirrors how Buffett actually builds conviction positions over
-                          # many purchases across months/years, never committing most of the capital
-                          # to one name in a single trade
+MAX_POSITION_PCT = 0.30  # no single position's TOTAL size may exceed 30% of total portfolio value --
+                          # mirrors how Buffett actually builds conviction positions over many purchases
+                          # across months/years, never committing most of the capital to one name at once
 CONFIDENCE_WEIGHTS = {"high": 2.0, "medium": 1.0, "low": 0.0}
+
+# How much a TRIM cuts current shares, keyed by confidence -- grounded in the
+# persona's margin-of-safety principle (how much the protective discount has
+# narrowed), not a price-based stop. "low" is never looked up here: a TRIM at
+# low confidence is treated as a no-op, same existing convention as SELL.
+TRIM_TARGET_FRACTION = {"high": 0.5, "medium": 0.75}
 
 
 def parse_args():
@@ -78,6 +107,12 @@ def run(scenario):
     print(f"Currently held: {sorted(held)}")
 
     price_data = get_price_history(evaluation_set, min_lookback_days=5)
+
+    market_value_positions = current_value(portfolio_state, price_data)
+    print(f"Mark-to-market: positions worth {market_value_positions:.2f} "
+          f"(unrealized P&L: {unrealized_pnl(portfolio_state, price_data):+.2f}), "
+          f"total portfolio value {portfolio_state['cash'] + market_value_positions:.2f}")
+
     positions_by_ticker = {p["ticker"]: p for p in portfolio_state["positions"]}
 
     print(f"Evaluating {len(evaluation_set)} tickers total this cycle (paid step)...\n")
@@ -100,6 +135,7 @@ def run(scenario):
         print(f"  -> {result['decision']} ({result['confidence']}): {result['reasoning'][:100]}")
         decisions[ticker] = result
 
+    # ---- SELLS: full exits, unconditional once triggered, low confidence is a no-op ----
     sells_executed = []
     for ticker in held:
         decision = decisions.get(ticker, {})
@@ -109,50 +145,102 @@ def run(scenario):
             remove_position(portfolio_state, ticker, exit_price)
             sells_executed.append(f"**{ticker}** @ {exit_price:.2f} ({decision['confidence']} confidence)")
 
-    buy_candidates = [
-        t for t in evaluation_set
+    # ---- TRIMS: partial reductions, unconditional once triggered, low confidence is a no-op ----
+    trims_executed = []
+    for ticker in held:
+        decision = decisions.get(ticker, {})
+        if decision.get("decision") == "TRIM" and decision.get("confidence") in TRIM_TARGET_FRACTION:
+            position = positions_by_ticker[ticker]
+            price = _current_price(price_data, ticker)
+            current_shares = position["shares"]
+            fraction = TRIM_TARGET_FRACTION[decision["confidence"]]
+            target_shares = int(current_shares * fraction)
+            if target_shares < current_shares:
+                print(f"\nTRIM {ticker} ({decision['confidence']} confidence) @ {price:.2f} -- "
+                      f"{current_shares} -> {target_shares} shares")
+                resize_position(portfolio_state, ticker, target_shares, price)
+                trims_executed.append(f"**{ticker}** -- {current_shares} -> {target_shares} shares "
+                                       f"@ {price:.2f} ({decision['confidence']} confidence)")
+
+    # ---- BUY (new) and ADD (existing) compete for the same limited cash pool ----
+    portfolio_value = portfolio_state["cash"] + current_value(portfolio_state, price_data)
+    max_position_value = portfolio_value * MAX_POSITION_PCT
+
+    buy_only = [
+        {"ticker": t, "kind": "buy", "confidence": decisions[t]["confidence"],
+         "weight": CONFIDENCE_WEIGHTS[decisions[t]["confidence"]],
+         "price": _current_price(price_data, t), "cap": max_position_value}
+        for t in evaluation_set
         if t not in held
         and decisions.get(t, {}).get("decision") == "BUY"
         and CONFIDENCE_WEIGHTS.get(decisions[t]["confidence"], 0) > 0
     ]
+    # Position-count cap only limits NEW positions -- adding to an existing
+    # one never opens a new slot, so it must never be gated by this.
     available_slots = MAX_POSITIONS - position_count(portfolio_state)
-    buy_candidates = buy_candidates[:max(0, available_slots)]
+    buy_only = buy_only[:max(0, available_slots)]
 
-    portfolio_value = portfolio_state["cash"] + total_invested(portfolio_state)
+    add_only = []
+    for t in held:
+        d = decisions.get(t, {})
+        if d.get("decision") == "ADD" and CONFIDENCE_WEIGHTS.get(d.get("confidence"), 0) > 0:
+            position = positions_by_ticker[t]
+            price = _current_price(price_data, t)
+            current_position_value = position["shares"] * price
+            remaining_room = max(0.0, max_position_value - current_position_value)
+            add_only.append({
+                "ticker": t, "kind": "add", "confidence": d["confidence"],
+                "weight": CONFIDENCE_WEIGHTS[d["confidence"]],
+                "price": price, "cap": remaining_room,
+            })
+
+    funding_candidates = buy_only + add_only
 
     buys_executed = []
-    if buy_candidates:
+    adds_executed = []
+    if funding_candidates:
         investable_cash = portfolio_state["cash"] * (1 - CASH_RESERVE_PCT)
-        max_position_value = portfolio_value * MAX_POSITION_PCT
-        total_weight = sum(CONFIDENCE_WEIGHTS[decisions[t]["confidence"]] for t in buy_candidates)
+        total_weight = sum(c["weight"] for c in funding_candidates)
         today = datetime.date.today().isoformat()
-        print(f"\n{len(buy_candidates)} BUY candidate(s), confidence-weighted "
-              f"(capped at {MAX_POSITION_PCT:.0%} of portfolio per position):")
-        for ticker in buy_candidates:
-            weight = CONFIDENCE_WEIGHTS[decisions[ticker]["confidence"]]
-            allocation = investable_cash * (weight / total_weight)
-            if allocation > max_position_value:
-                print(f"  capping {ticker} allocation from EUR {allocation:.2f} to EUR {max_position_value:.2f} (position cap)")
-                allocation = max_position_value
-            entry_price = _current_price(price_data, ticker)
-            shares = int(allocation // entry_price)
+        print(f"\n{len(funding_candidates)} BUY/ADD candidate(s), confidence-weighted "
+              f"(each capped at {MAX_POSITION_PCT:.0%} of portfolio for the position's total size):")
+        for c in funding_candidates:
+            allocation = investable_cash * (c["weight"] / total_weight)
+            if allocation > c["cap"]:
+                print(f"  capping {c['ticker']} ({c['kind']}) allocation from EUR {allocation:.2f} "
+                      f"to EUR {c['cap']:.2f} (position cap)")
+                allocation = c["cap"]
+            price = c["price"]
+            shares = int(allocation // price) if price else 0
             if shares < 1:
-                print(f"  SKIP {ticker} -- allocation EUR {allocation:.2f} too small for one share @ {entry_price:.2f}")
+                print(f"  SKIP {c['ticker']} ({c['kind']}) -- allocation EUR {allocation:.2f} "
+                      f"too small for one share @ {price:.2f}")
                 continue
-            sector = sectors.get(ticker, "Unknown")
-            print(f"  BUY {ticker} ({decisions[ticker]['confidence']} confidence) -- "
-                  f"{shares} shares @ {entry_price:.2f} = EUR {shares * entry_price:.2f}")
-            add_position(portfolio_state, ticker, sector, today, entry_price, shares)
-            buys_executed.append(f"**{ticker}** -- {shares} shares @ {entry_price:.2f} "
-                                  f"({decisions[ticker]['confidence']} confidence)")
+            if c["kind"] == "buy":
+                sector = sectors.get(c["ticker"], "Unknown")
+                print(f"  BUY {c['ticker']} ({c['confidence']} confidence) -- "
+                      f"{shares} shares @ {price:.2f} = EUR {shares * price:.2f}")
+                add_position(portfolio_state, c["ticker"], sector, today, price, shares)
+                buys_executed.append(f"**{c['ticker']}** -- {shares} shares @ {price:.2f} "
+                                      f"({c['confidence']} confidence)")
+            else:  # add
+                position = positions_by_ticker[c["ticker"]]
+                new_target = position["shares"] + shares
+                print(f"  ADD {c['ticker']} ({c['confidence']} confidence) -- "
+                      f"+{shares} shares @ {price:.2f} = EUR {shares * price:.2f} "
+                      f"(now {new_target} shares)")
+                resize_position(portfolio_state, c["ticker"], new_target, price)
+                adds_executed.append(f"**{c['ticker']}** -- +{shares} shares @ {price:.2f} "
+                                      f"(now {new_target} shares, {c['confidence']} confidence)")
     else:
-        print("\nNo BUY candidates this cycle (none above low confidence).")
+        print("\nNo BUY/ADD candidates this cycle (none above low confidence, "
+              "or none fit the available slots/position cap).")
 
     print("\nCommit this cycle's transactions to the saved portfolio state? (y/n):")
     choice = input("> ").strip().lower()
     if choice == "y":
         save_portfolio(portfolio_state, scenario)
-        log_daily_snapshot(portfolio_state, scenario)
+        log_daily_snapshot(portfolio_state, scenario, price_data=price_data)
 
         vault_lines = ["## Decisions"]
         for ticker in evaluation_set:
@@ -163,17 +251,25 @@ def run(scenario):
 
         vault_lines.append("## Actions taken")
         if sells_executed:
-            vault_lines.append("**Sold:**")
+            vault_lines.append("**Sold (full exit):**")
             for line in sells_executed:
                 vault_lines.append(f"- {line}")
+        if trims_executed:
+            vault_lines.append("**Trimmed:**")
+            for line in trims_executed:
+                vault_lines.append(f"- {line}")
         if buys_executed:
-            vault_lines.append("**Bought:**")
+            vault_lines.append("**Bought (new):**")
             for line in buys_executed:
                 vault_lines.append(f"- {line}")
-        if not sells_executed and not buys_executed:
+        if adds_executed:
+            vault_lines.append("**Added to:**")
+            for line in adds_executed:
+                vault_lines.append(f"- {line}")
+        if not sells_executed and not trims_executed and not buys_executed and not adds_executed:
             vault_lines.append("No transactions this cycle.")
 
-        write_vault_log(scenario, "Profile 2 (Buffett)", vault_lines, portfolio_state)
+        write_vault_log(scenario, "Profile 2 (Buffett)", vault_lines, portfolio_state, price_data=price_data)
         print("Committed -- portfolio state, daily log, and vault note updated.")
     else:
         print("Discarded -- this was a test run, nothing was saved.")

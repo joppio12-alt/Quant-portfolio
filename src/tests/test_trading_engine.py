@@ -179,7 +179,7 @@ def test_select_shortlist_respects_sector_cap_and_cash_reserve():
         {"ticker": "E", "sector": "Utilities", "cost": 5000, "score": 1.0},
         {"ticker": "F", "sector": "Financials", "cost": 5000, "score": 0.8},  # blocked: cash reserve
     ]
-    shortlist, blocked = select_shortlist(fake_candidates, fake_portfolio, portfolio_value=25000.0)
+    shortlist, pyramid_candidates, blocked = select_shortlist(fake_candidates, fake_portfolio, portfolio_value=25000.0)
 
     assert {c["ticker"] for c in shortlist} == {"A", "C", "D", "E"}
     assert {c["ticker"] for c in blocked} == {"B", "F"}

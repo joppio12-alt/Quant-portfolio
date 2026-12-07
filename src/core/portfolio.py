@@ -19,6 +19,16 @@ Position sizing operations:
   original open date -- only add_position/remove_position touch
   entry_date. Profile 1's exit logic and rotation never call these, so
   its stop/ATR/holding-period calculations are unaffected.
+
+Valuation:
+- total_invested: cost basis (what was paid) for every open position --
+  never changes with the market, only with add/trim/remove operations.
+- current_value / unrealized_pnl: mark-to-market valuation, using
+  whatever price_data (ticker -> OHLC DataFrame) the caller already
+  fetched. cash + total_invested() is NOT the portfolio's real value --
+  it's a pure accounting identity that always equals total capital ever
+  put in, regardless of market moves. cash + current_value() is the
+  actual current net worth.
 """
 
 import json
@@ -68,6 +78,37 @@ def sector_capital(state: dict) -> dict:
 
 def total_invested(state: dict) -> float:
     return sum(p["cost"] for p in state["positions"])
+
+
+def current_value(state: dict, price_data: dict = None) -> float:
+    """Marks every open position to its most recent available closing
+    price in price_data (ticker -> OHLC DataFrame with a 'Close' column,
+    as fetched by core/price_cache.py) and sums the result -- the
+    portfolio's actual current market value, as opposed to
+    total_invested()'s cost basis. A position whose ticker is missing
+    from price_data (or has no rows) falls back to its own cost basis
+    rather than crashing or silently dropping it from the total. With
+    price_data=None (no live prices available this call), falls back
+    entirely to cost basis -- equivalent to total_invested()."""
+    if price_data is None:
+        return total_invested(state)
+    total = 0.0
+    for p in state["positions"]:
+        prices = price_data.get(p["ticker"])
+        if prices is not None and len(prices) > 0:
+            total += p["shares"] * float(prices["Close"].iloc[-1])
+        else:
+            total += p["cost"]
+    return total
+
+
+def unrealized_pnl(state: dict, price_data: dict = None) -> float:
+    """current_value() minus total_invested() (cost basis) for open
+    positions only -- positive means positions are worth more than was
+    paid for them, negative means less. Shares current_value()'s
+    per-ticker cost-basis fallback, so it's always internally consistent
+    with it, and is exactly 0.0 when price_data=None."""
+    return current_value(state, price_data) - total_invested(state)
 
 
 def held_tickers(state: dict) -> set:

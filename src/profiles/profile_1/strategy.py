@@ -31,6 +31,7 @@ PROFILE_1_CONFIG = {
 }
 
 
+
 def add_entry_signal(df: pd.DataFrame, config: dict = PROFILE_1_CONFIG) -> pd.DataFrame:
     df = df.copy()
 
@@ -82,6 +83,49 @@ def check_exit(position: dict, today_row, config: dict = PROFILE_1_CONFIG, as_of
             return {"exit": True, "reason": "time_stop", "exit_price": close, "highest_close": highest_close}
 
     return {"exit": False, "reason": None, "exit_price": None, "highest_close": highest_close}
+
+def compute_volatility_trim_target(position: dict, today_row, portfolio_value: float,
+                                    config: dict = PROFILE_1_CONFIG, risk_pct: float = 0.01):
+    """NOT CALLED ANYWHERE -- built in advance in case Profile 1 ever wants
+    a trim concept, deliberately left unwired (not imported by
+    core/daily_runner.py, not referenced by check_exit). Needs a real
+    design/backtest pass, like every other confirmed parameter in this
+    profile, before ever being activated.
+
+    This is NOT the same kind of trim as Profile 2's: Profile 2's TRIM is
+    a conviction/margin-of-safety judgment call, which Profile 1 has no
+    equivalent of at all -- it's fully rules-based, no qualitative
+    judgment anywhere. This is a pure risk-control recalculation instead,
+    so it doesn't contradict "a broken trend is cut decisively, not
+    averaged into": it isn't a reaction to the trend weakening, only to
+    volatility (ATR) having risen since entry. The idea: re-derive the
+    share count that would keep this position's dollar risk at its
+    current trailing-stop distance in line with the same risk_pct
+    target used to size it when it was opened -- "risk defined upfront"
+    extended to mean risk stays current, not reopened to judgment.
+
+    Returns a lower target share count if today's ATR implies the
+    position is now risking meaningfully more than its original budget,
+    else None (no trim warranted). risk_pct is a placeholder here --
+    reconcile with core/risk.py's actual RISK_PCT constant before ever
+    activating this."""
+    atr_at_entry = position.get("atr_at_entry", today_row["atr14"])
+    atr_now = today_row["atr14"]
+    if atr_at_entry is None or atr_at_entry <= 0 or atr_now <= atr_at_entry:
+        return None  # volatility hasn't risen since entry -- nothing to correct
+
+    trailing_multiplier = config.get("trailing_stop_atr_multiplier", config["atr_stop_multiplier"])
+    risk_per_share_now = trailing_multiplier * atr_now
+    if risk_per_share_now <= 0:
+        return None
+
+    current_shares = position["shares"]
+    target_dollar_risk = risk_pct * portfolio_value
+    target_shares = int(target_dollar_risk // risk_per_share_now)
+
+    if target_shares < current_shares:
+        return target_shares
+    return None
 
 if __name__ == "__main__":
     ticker = "ASML.AS"

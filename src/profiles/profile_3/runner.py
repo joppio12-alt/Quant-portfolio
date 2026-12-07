@@ -83,6 +83,7 @@ import pandas as pd
 from core.portfolio import (
     load_portfolio, save_portfolio, held_tickers, total_invested,
     position_count, add_position, remove_position, resize_position,
+    current_value, unrealized_pnl,
 )
 from core.price_cache import get_price_history, get_benchmark_history
 from core.daily_runner import load_latest_universe, log_daily_snapshot, BENCHMARKS
@@ -418,6 +419,11 @@ def run(scenario, force_refresh_fundamentals=False):
     benchmarks = get_benchmark_history(BENCHMARKS, min_lookback_days=BENCHMARK_LOOKBACK_DAYS_P3)
     market_returns = _blended_market_returns(benchmarks)
 
+    market_value_positions = current_value(portfolio_state, price_data)
+    print(f"Mark-to-market: positions worth {market_value_positions:.2f} "
+          f"(unrealized P&L: {unrealized_pnl(portfolio_state, price_data):+.2f}), "
+          f"total portfolio value {portfolio_state['cash'] + market_value_positions:.2f}")
+
     print(f"Fetching fundamentals ({'forced refresh' if force_refresh_fundamentals else 'cache-aware'})...")
     fundamentals_by_ticker = get_fundamentals_cached(
         download_list, as_of_date, force_refresh=force_refresh_fundamentals,
@@ -465,7 +471,13 @@ def run(scenario, force_refresh_fundamentals=False):
             print(f"  note: {reflection_result.get('note', '')}")
 
     # ---- Diff target weights against current holdings ----
-    portfolio_value = portfolio_state["cash"] + total_invested(portfolio_state)
+    # ---- Diff target weights against current holdings ----
+    # Mark-to-market, not cost basis: every position's target size this
+    # cycle is weight * portfolio_value, so if this were cost basis, a
+    # position that's grown (or shrunk) in value since last cycle would
+    # get its target size computed wrong -- not just new positions, every
+    # held one, every cycle.
+    portfolio_value = portfolio_state["cash"] + current_value(portfolio_state, price_data)
     positions_by_ticker = {p["ticker"]: p for p in portfolio_state["positions"]}
     target_tickers = set(weights.index)
 
@@ -545,7 +557,7 @@ def run(scenario, force_refresh_fundamentals=False):
     choice = input("> ").strip().lower()
     if choice == "y":
         save_portfolio(portfolio_state, scenario)
-        log_daily_snapshot(portfolio_state, scenario, as_of=as_of_date)
+        log_daily_snapshot(portfolio_state, scenario, as_of=as_of_date, price_data=price_data)
         save_sleeve_state(updated_sleeve_state)
         save_regime_state(updated_regime_state)
 
@@ -592,7 +604,7 @@ def run(scenario, force_refresh_fundamentals=False):
         if not exits and not trims and not buys_executed and not topups_executed:
             vault_lines.append("No transactions this cycle.")
 
-        write_vault_log(scenario, PROFILE_NAME, vault_lines, portfolio_state, as_of=as_of_date)
+        write_vault_log(scenario, PROFILE_NAME, vault_lines, portfolio_state, as_of=as_of_date, price_data=price_data)
         print("Committed -- portfolio state, sleeve/regime state, daily log, and vault note updated.")
     else:
         print("Discarded -- this was a test run, nothing was saved (sleeve/regime state unchanged).")

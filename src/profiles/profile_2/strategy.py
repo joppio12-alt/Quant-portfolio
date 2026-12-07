@@ -14,16 +14,34 @@ no backtest for this profile and there never fully will be (see
 
 Evaluation is framed differently depending on whether the ticker is
 currently held: a held ticker gets its real position context (shares,
-entry price/date, current price, unrealized %) and is asked an EXIT
-question (HOLD or SELL); a ticker not held is asked an ENTRY question
-(BUY or SKIP). This keeps the decision schema mapped 1:1 to what
-profiles/profile_2_runner.py can actually act on, and -- more
-importantly -- means the model is actually told what it already owns,
-rather than reasoning every ticker as if starting from zero.
+entry price/date, current price, unrealized %) and is asked a
+POSITION-MANAGEMENT question (ADD / HOLD / TRIM / SELL); a ticker not
+held is asked an ENTRY question (BUY or SKIP). This keeps the decision
+schema mapped 1:1 to what profiles/profile_2_runner.py can actually act
+on, and -- more importantly -- means the model is actually told what it
+already owns, rather than reasoning every ticker as if starting from
+zero.
+
+ADD/TRIM were added 2026-12-07 so conviction on an existing holding can
+strengthen or soften without forcing a full exit-then-reentry. The model
+only decides DIRECTION and CONFIDENCE, same as every other decision here
+-- how much an ADD or TRIM actually moves share count is computed
+mechanically in runner.py from that confidence, never specified by the
+model itself (keeps sizing rules-based, consistent with how BUY sizing
+already works).
 
 Requires: pip install anthropic
 Requires: ANTHROPIC_API_KEY environment variable set.
 Each call to evaluate_ticker() costs real API tokens.
+
+JSON parsing: despite being told to respond with ONLY a JSON object,
+the model does not always produce strictly valid JSON -- observed
+failure modes are an unterminated "reasoning" string (the closing
+quote before the final '}' is simply missing), a stray extra quote,
+and a "wait, let me fix that" self-correction that appends a second,
+corrected JSON block after the first. _extract_last_json_block and
+_repair_and_parse handle these without discarding a real decision just
+because the surrounding prose wasn't strictly well-formed.
 """
 
 import os
@@ -89,14 +107,21 @@ def build_user_prompt(ticker, ticker_news, general_news, fundamentals, holding=N
             f"You currently hold {holding['shares']} shares of {ticker}, bought at "
             f"{holding['entry_price']:.2f} on {holding['entry_date']} (current price "
             f"{holding['current_price']:.2f}, unrealized {holding['unrealized_pct']:+.1f}%). "
-            f"This is an EXIT decision, not an entry decision: has your original thesis "
-            f"broken, or does the business still deserve ownership at today's price?"
+            f"This is a POSITION-MANAGEMENT decision, not a fresh entry: has your "
+            f"conviction in this business changed since you bought it, and if so, how much?"
         )
-        decision_line = '"decision": "HOLD" | "SELL",'
+        decision_line = '"decision": "ADD" | "HOLD" | "TRIM" | "SELL",'
         decision_note = (
-            "Use HOLD if the original thesis is intact and you'd keep owning this. "
-            "Use SELL only if you'd genuinely exit the entire position today -- a real "
-            "thesis break, not a vague dip in enthusiasm."
+            "Use ADD if your conviction has genuinely strengthened and you'd want to own "
+            "more of this business at today's price -- not just because the price moved. "
+            "Use HOLD if the original thesis is intact and today's position size is still "
+            "right. Use TRIM if your margin of safety has eroded or your conviction has "
+            "softened somewhat, but the business still deserves partial ownership -- not "
+            "a full exit. Use SELL only if you'd genuinely exit the entire position today "
+            "-- a real thesis break, not a vague dip in enthusiasm. How much an ADD or "
+            "TRIM actually moves your position size is decided mechanically from your "
+            "stated confidence, not by you -- just tell me the direction and how sure "
+            "you are."
         )
     else:
         position_context = (
@@ -140,6 +165,63 @@ markdown code fences:
 """
 
 
+def _extract_last_json_block(text: str) -> str:
+    """Returns the LAST top-level balanced {...} span found in text --
+    i.e. the model's final answer, even after a "wait, let me fix that"
+    self-correction that leaves an earlier (possibly also valid) JSON
+    block sitting before it. Falls back to the whole text if no
+    balanced brace span is found at all, so downstream parsing still
+    gets something to work with."""
+    best = None
+    for start, ch in enumerate(text):
+        if ch != "{":
+            continue
+        depth = 0
+        for i in range(start, len(text)):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    best = text[start:i + 1]
+                    break
+    return best if best is not None else text
+
+
+def _repair_and_parse(block: str):
+    """Tolerant fallback for a JSON object whose 'reasoning' string
+    didn't come out strictly well-formed (observed: the model omits the
+    closing quote before the final '}', or leaves a stray extra quote).
+    Extracts each expected field by regex instead of requiring the
+    whole object to be strict JSON -- this is specifically to avoid
+    throwing away a real decision and its reasoning just because the
+    one long free-text field wasn't perfectly closed. Returns None
+    (never a dict) if even ticker/decision can't be recovered, so the
+    caller can fall through to a genuine failure."""
+    def field(pattern, flags=0):
+        m = re.search(pattern, block, flags)
+        return m.group(1).strip() if m else None
+
+    ticker = field(r'"ticker"\s*:\s*"([^"]*)"')
+    decision = field(r'"decision"\s*:\s*"([^"]*)"')
+    confidence = field(r'"confidence"\s*:\s*"([^"]*)"')
+    reasoning = field(r'"reasoning"\s*:\s*"(.*)', re.DOTALL)
+    if reasoning is not None:
+        # Whatever's left after the prose -- a dangling closing brace, a
+        # stray extra quote, trailing whitespace -- gets trimmed without
+        # requiring the string to have been properly closed to begin with.
+        reasoning = re.sub(r'"?\s*\}\s*$', "", reasoning).rstrip().rstrip('"').strip()
+
+    if ticker is None or decision is None:
+        return None
+    return {
+        "ticker": ticker,
+        "decision": decision,
+        "confidence": confidence or "low",
+        "reasoning": reasoning or "",
+    }
+
+
 def evaluate_ticker(ticker, client=None, persona_text=None, max_age_hours=168, holding=None):
     client = client or anthropic.Anthropic()
     persona_text = persona_text or load_persona()
@@ -171,12 +253,19 @@ def evaluate_ticker(ticker, client=None, persona_text=None, max_age_hours=168, h
 
     raw_text = text_blocks[0].strip()
     raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text).strip()
-    raw_text = re.sub(r",(\s*})", r"\1", raw_text)  # strip trailing comma before closing brace
-    raw_text = re.sub(r";(\s*})", r"\1", raw_text)  # strip trailing semicolon before closing brace
+
+    json_block = _extract_last_json_block(raw_text)
+    cleaned = re.sub(r",(\s*})", r"\1", json_block)  # strip trailing comma before closing brace
+    cleaned = re.sub(r";(\s*})", r"\1", cleaned)      # strip trailing semicolon before closing brace
 
     try:
-        return json.loads(raw_text)
+        return json.loads(cleaned)
     except json.JSONDecodeError:
+        repaired = _repair_and_parse(json_block)
+        if repaired is not None:
+            print(f"  NOTE: {ticker} response wasn't strictly valid JSON -- "
+                  f"recovered via field-level fallback (decision: {repaired['decision']})")
+            return repaired
         print(f"  WARNING: could not parse JSON response for {ticker}, raw output:")
         print(f"  {raw_text}")
         return {"ticker": ticker, "decision": "SKIP", "confidence": "low",
