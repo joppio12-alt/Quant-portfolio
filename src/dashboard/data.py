@@ -1,0 +1,137 @@
+"""
+Data-loading layer for the dashboard. Pure read-only -- never calls
+save_portfolio, never fetches live prices, never touches anything a
+runner would touch. Reads exactly the same files the runners already
+produce: the portfolio_state JSON (core.portfolio) and the daily CSV
+log (core.daily_runner.log_daily_snapshot). No network access, so
+opening the dashboard is always fast regardless of whether a profile's
+last run took a while to re-pull price history.
+
+Requires Python 3.10+ (uses the `X | None` union syntax and `dict[...]`
+generics below).
+"""
+
+import csv
+import datetime
+from dataclasses import dataclass
+from pathlib import Path
+
+from core.portfolio import load_portfolio, position_count, STARTING_CASH
+from dashboard.config import SCENARIOS
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+DATA_DIR = PROJECT_ROOT / "data"
+VAULT_DIR = PROJECT_ROOT / "TradingVault" / "Scenarios"
+
+
+@dataclass
+class ScenarioSnapshot:
+    scenario: str
+    profile_label: str
+    scenario_label: str
+    portfolio_state: dict
+    log_rows: list          # dict rows from daily_log_<scenario>.csv, oldest first
+    log_path_exists: bool
+
+    @property
+    def latest_row(self) -> dict | None:
+        return self.log_rows[-1] if self.log_rows else None
+
+    @property
+    def current_total_value(self) -> float | None:
+        """Mark-to-market total portfolio value as of the last logged
+        day (cash + market_value of positions). None if no log exists
+        yet, or the log predates the mark-to-market columns."""
+        row = self.latest_row
+        if row is None or row.get("market_value") in (None, ""):
+            return None
+        return float(row["market_value"])
+
+    @property
+    def current_unrealized_pnl(self) -> float | None:
+        row = self.latest_row
+        if row is None or row.get("unrealized_pnl") in (None, ""):
+            return None
+        return float(row["unrealized_pnl"])
+
+    @property
+    def total_return_pct(self) -> float | None:
+        """Return since inception, based on STARTING_CASH vs. the
+        current mark-to-market value. None if we don't have one yet."""
+        value = self.current_total_value
+        if value is None:
+            return None
+        return (value / STARTING_CASH - 1.0) * 100.0
+
+    @property
+    def open_position_count(self) -> int:
+        return position_count(self.portfolio_state)
+
+    @property
+    def last_updated(self) -> str | None:
+        row = self.latest_row
+        return row["date"] if row else None
+
+    def equity_curve(self) -> list[tuple[str, float]]:
+        """(date, market_value) pairs, oldest first, skipping any row
+        that predates the mark-to-market columns (blank market_value)."""
+        curve = []
+        for row in self.log_rows:
+            mv = row.get("market_value")
+            if mv not in (None, ""):
+                curve.append((row["date"], float(mv)))
+        return curve
+
+
+def _daily_log_path(scenario: str) -> Path:
+    return DATA_DIR / f"daily_log_{scenario}.csv"
+
+
+def _load_log_rows(scenario: str) -> tuple[list[dict], bool]:
+    path = _daily_log_path(scenario)
+    if not path.exists():
+        return [], False
+    with open(path, newline="") as f:
+        return list(csv.DictReader(f)), True
+
+
+def load_scenario(config_entry: dict) -> ScenarioSnapshot:
+    scenario = config_entry["scenario"]
+    portfolio_state = load_portfolio(scenario)
+    log_rows, log_exists = _load_log_rows(scenario)
+    return ScenarioSnapshot(
+        scenario=scenario,
+        profile_label=config_entry["profile_label"],
+        scenario_label=config_entry["scenario_label"],
+        portfolio_state=portfolio_state,
+        log_rows=log_rows,
+        log_path_exists=log_exists,
+    )
+
+
+def load_all() -> dict[str, ScenarioSnapshot]:
+    """Loads every scenario listed in dashboard.config.SCENARIOS. A
+    missing portfolio/log file is not an error -- load_portfolio()
+    already returns a fresh empty state for an unseen scenario, and an
+    empty log list is handled throughout ScenarioSnapshot -- so a
+    brand-new scenario that hasn't run yet just shows up empty instead
+    of crashing the dashboard."""
+    return {entry["scenario"]: load_scenario(entry) for entry in SCENARIOS}
+
+
+def vault_note_path(config_entry: dict, as_of: str = None) -> Path:
+    as_of = as_of or datetime.date.today().isoformat()
+    return VAULT_DIR / config_entry["vault_subpath"] / f"{as_of}.md"
+
+
+if __name__ == "__main__":
+    snapshots = load_all()
+    for scenario, snap in snapshots.items():
+        print(f"{snap.profile_label} / {snap.scenario_label} ({scenario}):")
+        print(f"  Open positions: {snap.open_position_count}")
+        print(f"  Current value: {snap.current_total_value}")
+        print(f"  Unrealized P&L: {snap.current_unrealized_pnl}")
+        print(f"  Total return: {snap.total_return_pct}")
+        print(f"  Last updated: {snap.last_updated}")
+        print(f"  Equity curve points: {len(snap.equity_curve())}")
+        print()
