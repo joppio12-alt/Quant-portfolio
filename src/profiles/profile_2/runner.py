@@ -43,6 +43,14 @@ same philosophy BUY sizing already used:
   explicitly exempt from the MAX_POSITIONS position-count cap -- adding
   to an existing name never opens a new slot, so it should never be
   blocked by how many *other* positions are already open.
+
+Every executed trade (SELL, TRIM, BUY, ADD) is collected into
+trade_log_entries as it's applied to portfolio_state, then -- ONLY if
+the cycle is committed -- written out via core.trade_log.log_trade
+inside the same `if choice == "y":` block that saves everything else.
+A discarded run must leave no trace, same as save_portfolio/
+log_daily_snapshot/the vault note, so nothing calls log_trade directly
+at the point a trade is computed.
 """
 
 import argparse
@@ -57,6 +65,7 @@ from core.portfolio import (
 from core.price_cache import get_price_history
 from core.daily_runner import load_latest_universe, log_daily_snapshot
 from core.vault_log import write_vault_log
+from core.trade_log import log_trade
 from profiles.profile_2.screener import screen_tickers
 from profiles.profile_2.strategy import evaluate_ticker, load_persona
 
@@ -89,6 +98,9 @@ def _current_price(price_data, ticker):
 def run(scenario):
     client = anthropic.Anthropic()
     persona_text = load_persona()
+
+    as_of_date = datetime.date.today().isoformat()
+    trade_log_entries = []  # collected as trades are computed; only written to disk if committed below
 
     portfolio_state = load_portfolio(scenario)
     held = held_tickers(portfolio_state)
@@ -140,9 +152,16 @@ def run(scenario):
     for ticker in held:
         decision = decisions.get(ticker, {})
         if decision.get("decision") == "SELL" and decision.get("confidence") != "low":
+            shares_before = positions_by_ticker[ticker]["shares"]
             exit_price = _current_price(price_data, ticker)
             print(f"\nSELL {ticker} ({decision['confidence']} confidence) @ {exit_price:.2f}")
             remove_position(portfolio_state, ticker, exit_price)
+            trade_log_entries.append({
+                "date": as_of_date, "ticker": ticker, "action": "exit",
+                "shares": shares_before, "price": exit_price,
+                "reason": f"SELL ({decision['confidence']} confidence): {decision['reasoning'][:80]}",
+                "shares_after": 0,
+            })
             sells_executed.append(f"**{ticker}** @ {exit_price:.2f} ({decision['confidence']} confidence)")
 
     # ---- TRIMS: partial reductions, unconditional once triggered, low confidence is a no-op ----
@@ -159,6 +178,12 @@ def run(scenario):
                 print(f"\nTRIM {ticker} ({decision['confidence']} confidence) @ {price:.2f} -- "
                       f"{current_shares} -> {target_shares} shares")
                 resize_position(portfolio_state, ticker, target_shares, price)
+                trade_log_entries.append({
+                    "date": as_of_date, "ticker": ticker, "action": "trim",
+                    "shares": current_shares - target_shares, "price": price,
+                    "reason": f"TRIM ({decision['confidence']} confidence): {decision['reasoning'][:80]}",
+                    "shares_after": target_shares,
+                })
                 trims_executed.append(f"**{ticker}** -- {current_shares} -> {target_shares} shares "
                                        f"@ {price:.2f} ({decision['confidence']} confidence)")
 
@@ -201,7 +226,6 @@ def run(scenario):
     if funding_candidates:
         investable_cash = portfolio_state["cash"] * (1 - CASH_RESERVE_PCT)
         total_weight = sum(c["weight"] for c in funding_candidates)
-        today = datetime.date.today().isoformat()
         print(f"\n{len(funding_candidates)} BUY/ADD candidate(s), confidence-weighted "
               f"(each capped at {MAX_POSITION_PCT:.0%} of portfolio for the position's total size):")
         for c in funding_candidates:
@@ -220,7 +244,12 @@ def run(scenario):
                 sector = sectors.get(c["ticker"], "Unknown")
                 print(f"  BUY {c['ticker']} ({c['confidence']} confidence) -- "
                       f"{shares} shares @ {price:.2f} = EUR {shares * price:.2f}")
-                add_position(portfolio_state, c["ticker"], sector, today, price, shares)
+                add_position(portfolio_state, c["ticker"], sector, as_of_date, price, shares)
+                trade_log_entries.append({
+                    "date": as_of_date, "ticker": c["ticker"], "action": "entry",
+                    "shares": shares, "price": price,
+                    "reason": f"BUY ({c['confidence']} confidence)", "shares_after": shares,
+                })
                 buys_executed.append(f"**{c['ticker']}** -- {shares} shares @ {price:.2f} "
                                       f"({c['confidence']} confidence)")
             else:  # add
@@ -230,6 +259,11 @@ def run(scenario):
                       f"+{shares} shares @ {price:.2f} = EUR {shares * price:.2f} "
                       f"(now {new_target} shares)")
                 resize_position(portfolio_state, c["ticker"], new_target, price)
+                trade_log_entries.append({
+                    "date": as_of_date, "ticker": c["ticker"], "action": "add",
+                    "shares": shares, "price": price,
+                    "reason": f"ADD ({c['confidence']} confidence)", "shares_after": new_target,
+                })
                 adds_executed.append(f"**{c['ticker']}** -- +{shares} shares @ {price:.2f} "
                                       f"(now {new_target} shares, {c['confidence']} confidence)")
     else:
@@ -240,7 +274,10 @@ def run(scenario):
     choice = input("> ").strip().lower()
     if choice == "y":
         save_portfolio(portfolio_state, scenario)
-        log_daily_snapshot(portfolio_state, scenario, price_data=price_data)
+        log_daily_snapshot(portfolio_state, scenario, as_of=as_of_date, price_data=price_data)
+        for entry in trade_log_entries:
+            log_trade(scenario, entry["date"], entry["ticker"], entry["action"], entry["shares"],
+                       entry["price"], entry["reason"], entry["shares_after"])
 
         vault_lines = ["## Decisions"]
         for ticker in evaluation_set:

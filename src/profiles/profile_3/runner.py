@@ -71,6 +71,13 @@ reflection log (reflection.write_reflection_log, called inside
 maybe_reflect): it's a standing audit trail of every sanity check this
 profile has ever run, deliberately independent of whether that
 cycle's trades were committed -- see reflection.py's docstring.
+
+Every executed trade (exit, trim, new entry, top-up) is collected into
+trade_log_entries as it's applied to portfolio_state, then -- ONLY if
+the cycle is committed -- written out via core.trade_log.log_trade
+inside the same `if choice == "y":` block that saves everything else.
+A discarded run must leave no trace, same as save_portfolio/sleeve-
+state/regime-state/log_daily_snapshot/the vault note.
 """
 
 import argparse
@@ -89,6 +96,7 @@ from core.price_cache import get_price_history, get_benchmark_history
 from core.daily_runner import load_latest_universe, log_daily_snapshot, BENCHMARKS
 from core.vault_log import write_vault_log
 from core.fundamentals import fetch_fundamentals, Fundamentals
+from core.trade_log import log_trade
 
 from profiles.profile_3.sleeves import (
     SLEEVE_NAMES, load_sleeve_state, save_sleeve_state, run_sleeves, combine_sleeves,
@@ -402,6 +410,7 @@ def allocate_trades(candidates, portfolio_value, available_cash, cash_reserve_pc
 
 def run(scenario, force_refresh_fundamentals=False):
     as_of_date = datetime.date.today().isoformat()
+    trade_log_entries = []  # collected as trades are computed; only written to disk if committed below
 
     portfolio_state = load_portfolio(scenario)
     held = held_tickers(portfolio_state)
@@ -471,7 +480,6 @@ def run(scenario, force_refresh_fundamentals=False):
             print(f"  note: {reflection_result.get('note', '')}")
 
     # ---- Diff target weights against current holdings ----
-    # ---- Diff target weights against current holdings ----
     # Mark-to-market, not cost basis: every position's target size this
     # cycle is weight * portfolio_value, so if this were cost basis, a
     # position that's grown (or shrunk) in value since last cycle would
@@ -514,11 +522,21 @@ def run(scenario, force_refresh_fundamentals=False):
         print(f"  SELL {e['ticker']}: {e['shares']} shares @ {e['exit_price']:.2f} "
               f"(proceeds ~{e['proceeds']:.2f})")
         remove_position(portfolio_state, e["ticker"], e["exit_price"])
+        trade_log_entries.append({
+            "date": as_of_date, "ticker": e["ticker"], "action": "exit",
+            "shares": e["shares"], "price": e["exit_price"],
+            "reason": "exited target universe", "shares_after": 0,
+        })
 
     for t in trims:
         print(f"  TRIM {t['ticker']}: sell {t['shares_sold']} shares @ {t['price']:.2f} "
               f"(proceeds ~{t['proceeds']:.2f}, down to {t['target_shares']} shares)")
         resize_position(portfolio_state, t["ticker"], t["target_shares"], t["price"])
+        trade_log_entries.append({
+            "date": as_of_date, "ticker": t["ticker"], "action": "trim",
+            "shares": t["shares_sold"], "price": t["price"],
+            "reason": "rebalanced down to new target weight", "shares_after": t["target_shares"],
+        })
 
     combined_candidates = sorted(new_candidates + topup_candidates, key=lambda c: c["weight"], reverse=True)
     to_execute, skipped_allocation = allocate_trades(
@@ -535,12 +553,22 @@ def run(scenario, force_refresh_fundamentals=False):
                 portfolio_state, ticker=c["ticker"], sector=c["sector"],
                 entry_date=as_of_date, entry_price=c["price"], shares=c["shares"],
             )
+            trade_log_entries.append({
+                "date": as_of_date, "ticker": c["ticker"], "action": "entry",
+                "shares": c["shares"], "price": c["price"],
+                "reason": f"new entry, target weight {c['weight']:.3f}", "shares_after": c["shares"],
+            })
             buys_executed.append(f"**{c['ticker']}** -- {c['shares']} shares @ {c['price']:.2f} "
                                   f"(target weight {c['weight']:.3f})")
         else:  # topup
             print(f"  TOP UP {c['ticker']} (weight={c['weight']:.3f}): +{c['shares']} shares @ "
                   f"{c['price']:.2f} = {c['cost']:.2f} (up to {c['target_shares']} shares)")
             resize_position(portfolio_state, c["ticker"], c["target_shares"], c["price"])
+            trade_log_entries.append({
+                "date": as_of_date, "ticker": c["ticker"], "action": "add",
+                "shares": c["shares"], "price": c["price"],
+                "reason": f"top-up, target weight {c['weight']:.3f}", "shares_after": c["target_shares"],
+            })
             topups_executed.append(f"**{c['ticker']}** -- +{c['shares']} shares @ {c['price']:.2f} "
                                     f"(now {c['target_shares']} shares, target weight {c['weight']:.3f})")
 
@@ -560,6 +588,9 @@ def run(scenario, force_refresh_fundamentals=False):
         log_daily_snapshot(portfolio_state, scenario, as_of=as_of_date, price_data=price_data)
         save_sleeve_state(updated_sleeve_state)
         save_regime_state(updated_regime_state)
+        for entry in trade_log_entries:
+            log_trade(scenario, entry["date"], entry["ticker"], entry["action"], entry["shares"],
+                       entry["price"], entry["reason"], entry["shares_after"])
 
         vault_lines = ["## Sleeve activity"]
         for name in SLEEVE_NAMES:

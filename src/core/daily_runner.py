@@ -15,6 +15,7 @@ from core.portfolio import (
     current_value, unrealized_pnl,
 )
 from core.price_cache import get_price_history, get_benchmark_history
+from core.trade_log import log_trade
 
 PROFILE_REGISTRY = {
     "profile_1": "profiles.profile_1.strategy",
@@ -96,7 +97,8 @@ def check_open_positions(portfolio_state: dict, price_data: dict, check_exit) ->
     return exit_candidates
 
 
-def confirm_and_execute_exits(exit_candidates: list, portfolio_state: dict, scenario: str = SCENARIO) -> dict:
+def confirm_and_execute_exits(exit_candidates: list, portfolio_state: dict, scenario: str, as_of_date: str,
+                               trade_log_entries: list) -> dict:
     if not exit_candidates:
         return portfolio_state
 
@@ -110,6 +112,11 @@ def confirm_and_execute_exits(exit_candidates: list, portfolio_state: dict, scen
     for e in exit_candidates:
         if e["ticker"] in approved_tickers:
             portfolio_state = remove_position(portfolio_state, e["ticker"], e["exit_price"])
+            trade_log_entries.append({
+                "date": as_of_date, "ticker": e["ticker"], "action": "exit",
+                "shares": e["shares"], "price": e["exit_price"],
+                "reason": e["reason"], "shares_after": 0,
+            })
             print(f"Recorded exit: {e['ticker']}")
 
     return portfolio_state
@@ -243,30 +250,36 @@ def select_shortlist(ranked_candidates: list, portfolio_state: dict, portfolio_v
     return shortlist, pyramid_candidates, blocked
 
 
-def confirm_and_record(shortlist: list, portfolio_state: dict, scenario: str = SCENARIO) -> dict:
+def confirm_and_record(shortlist: list, portfolio_state: dict, scenario: str, as_of_date: str,
+                        trade_log_entries: list) -> dict:
     print(f"\nTaking all {len(shortlist)} shortlisted candidate(s) (auto-approved):")
     approved_tickers = {c["ticker"] for c in shortlist}
 
-    today_str = datetime.date.today().isoformat()
     for c in shortlist:
         if c["ticker"] in approved_tickers:
             portfolio_state = add_position(
                 portfolio_state,
                 ticker=c["ticker"],
                 sector=c["sector"],
-                entry_date=today_str,
+                entry_date=as_of_date,
                 entry_price=c["close"],
                 shares=c["shares"],
                 stop_price=c["stop_price"],
                 track=c["track"],
                 atr_at_entry=c["atr14"],
             )
+            trade_log_entries.append({
+                "date": as_of_date, "ticker": c["ticker"], "action": "entry",
+                "shares": c["shares"], "price": c["close"],
+                "reason": f"score={c['score']:.2f}, ADX={c['adx14']:.1f}", "shares_after": c["shares"],
+            })
             print(f"Recorded entry: {c['ticker']}")
 
     return portfolio_state
 
 
-def confirm_and_pyramid(pyramid_candidates: list, portfolio_state: dict, scenario: str = SCENARIO) -> dict:
+def confirm_and_pyramid(pyramid_candidates: list, portfolio_state: dict, scenario: str, as_of_date: str,
+                         trade_log_entries: list) -> dict:
     """Adds to an existing position on a fresh re-confirmed entry signal.
     Deliberately uses add_to_position (not add_position): it grows
     shares and recomputes entry_price as the weighted-average cost
@@ -281,6 +294,11 @@ def confirm_and_pyramid(pyramid_candidates: list, portfolio_state: dict, scenari
         position = next(p for p in portfolio_state["positions"] if p["ticker"] == c["ticker"])
         shares_before = position["shares"]
         add_to_position(portfolio_state, c["ticker"], c["shares"], c["close"])
+        trade_log_entries.append({
+            "date": as_of_date, "ticker": c["ticker"], "action": "add",
+            "shares": c["shares"], "price": c["close"],
+            "reason": f"pyramid add, score={c['score']:.2f}", "shares_after": shares_before + c["shares"],
+        })
         print(f"Added to {c['ticker']}: +{c['shares']} shares @ {c['close']} "
               f"(now {shares_before + c['shares']} shares)")
     return portfolio_state
@@ -305,23 +323,37 @@ def score_held_position(position: dict, price_data: dict, benchmarks: dict, scor
 def evaluate_rotation(blocked_candidates: list, portfolio_state: dict, price_data: dict,
                     benchmarks: dict, scoring_params: tuple, trading_days_held) -> dict:
     if not blocked_candidates or not portfolio_state["positions"]:
+        print(f"  [rotation debug] skipping: {len(blocked_candidates)} blocked, "
+              f"{len(portfolio_state['positions'])} open position(s)")
         return None
+
+    print(f"  [rotation debug] top blocked candidate: {blocked_candidates[0]['ticker']} "
+          f"score={blocked_candidates[0]['score']:.2f}")
 
     eligible_held = []
     for position in portfolio_state["positions"]:
-        if trading_days_held(position["entry_date"]) >= MIN_HOLDING_DAYS_FOR_ROTATION:
-            result = score_held_position(position, price_data, benchmarks, scoring_params)
-            if result is not None:
-                held_score, held_close = result
-                eligible_held.append((position, held_score, held_close))
+        days = trading_days_held(position["entry_date"])
+        eligible = days >= MIN_HOLDING_DAYS_FOR_ROTATION
+        result = score_held_position(position, price_data, benchmarks, scoring_params) if eligible else None
+        score_str = f"score={result[0]:.2f}" if result else "not scored"
+        print(f"  [rotation debug] held {position['ticker']}: entry_date={position['entry_date']}, "
+              f"trading_days_held={days}, eligible={eligible}, {score_str}")
+        if result is not None:
+            held_score, held_close = result
+            eligible_held.append((position, held_score, held_close))
 
     if not eligible_held:
+        print("  [rotation debug] no eligible held positions (none have hit the "
+              f"{MIN_HOLDING_DAYS_FOR_ROTATION}-day minimum) -- rotation cannot fire today")
         return None
 
     weakest_position, weakest_score, weakest_close = min(eligible_held, key=lambda x: x[1])
     best_blocked = blocked_candidates[0]
+    margin = best_blocked["score"] - weakest_score
+    print(f"  [rotation debug] weakest eligible held: {weakest_position['ticker']} score={weakest_score:.2f} "
+          f"-- margin to best blocked = {margin:.2f} (need >= {ROTATION_SCORE_MARGIN})")
 
-    if best_blocked["score"] - weakest_score >= ROTATION_SCORE_MARGIN:
+    if margin >= ROTATION_SCORE_MARGIN:
         return {
             "sell": weakest_position,
             "sell_score": weakest_score,
@@ -331,7 +363,8 @@ def evaluate_rotation(blocked_candidates: list, portfolio_state: dict, price_dat
     return None
 
 
-def confirm_and_execute_rotation(rotation: dict, portfolio_state: dict, scenario: str = SCENARIO) -> dict:
+def confirm_and_execute_rotation(rotation: dict, portfolio_state: dict, scenario: str, as_of_date: str,
+                                  trade_log_entries: list) -> dict:
     sell = rotation["sell"]
     buy = rotation["buy"]
     margin = buy["score"] - rotation["sell_score"]
@@ -351,18 +384,27 @@ def confirm_and_execute_rotation(rotation: dict, portfolio_state: dict, scenario
         return portfolio_state
 
     portfolio_state = remove_position(portfolio_state, sell["ticker"], rotation["sell_price"])
-    today_str = datetime.date.today().isoformat()
+    trade_log_entries.append({
+        "date": as_of_date, "ticker": sell["ticker"], "action": "rotation_sell",
+        "shares": sell["shares"], "price": rotation["sell_price"],
+        "reason": f"rotated out for {buy['ticker']} (margin {margin:.2f})", "shares_after": 0,
+    })
     portfolio_state = add_position(
         portfolio_state,
         ticker=buy["ticker"],
         sector=buy["sector"],
-        entry_date=today_str,
+        entry_date=as_of_date,
         entry_price=buy["close"],
         shares=buy["shares"],
         stop_price=buy["stop_price"],
         track=buy["track"],
         atr_at_entry=buy["atr14"],
     )
+    trade_log_entries.append({
+        "date": as_of_date, "ticker": buy["ticker"], "action": "rotation_buy",
+        "shares": buy["shares"], "price": buy["close"],
+        "reason": f"rotated in from {sell['ticker']} (margin {margin:.2f})", "shares_after": buy["shares"],
+    })
     print(f"Rotation executed: sold {sell['ticker']}, bought {buy['ticker']}")
     return portfolio_state
 
@@ -432,6 +474,9 @@ if __name__ == "__main__":
     scenario = args.scenario
     add_entry_signal, check_exit, trading_days_held = load_profile(args.profile)
 
+    as_of_date = datetime.date.today().isoformat()
+    trade_log_entries = []  # collected as trades are computed; only written to disk if committed below
+
     universe = load_latest_universe()
     all_tickers = universe["europe"] + universe["global"]
 
@@ -461,11 +506,12 @@ if __name__ == "__main__":
         print("\nChecking open positions for exit conditions...")
         exit_candidates = check_open_positions(portfolio_state, price_data, check_exit)
         if exit_candidates:
-            portfolio_state = confirm_and_execute_exits(exit_candidates, portfolio_state, scenario)
+            portfolio_state = confirm_and_execute_exits(exit_candidates, portfolio_state, scenario, as_of_date,
+                                                         trade_log_entries)
         else:
             print("No exit conditions triggered today.")
 
-    portfolio_value = portfolio_state["cash"] + total_invested(portfolio_state)
+    portfolio_value = portfolio_state["cash"] + current_value(portfolio_state, price_data)
 
     print("\nScanning for entry signals...")
     candidates = find_candidates(universe, price_data, benchmarks, portfolio_value, add_entry_signal)
@@ -475,12 +521,14 @@ if __name__ == "__main__":
         ranked, scoring_params = score_candidates(candidates)
         shortlist, pyramid_candidates, blocked = select_shortlist(ranked, portfolio_state, portfolio_value)
         if shortlist:
-            portfolio_state = confirm_and_record(shortlist, portfolio_state, scenario)
+            portfolio_state = confirm_and_record(shortlist, portfolio_state, scenario, as_of_date, trade_log_entries)
         if pyramid_candidates:
-            portfolio_state = confirm_and_pyramid(pyramid_candidates, portfolio_state, scenario)
+            portfolio_state = confirm_and_pyramid(pyramid_candidates, portfolio_state, scenario, as_of_date,
+                                                   trade_log_entries)
         rotation = evaluate_rotation(blocked, portfolio_state, price_data, benchmarks, scoring_params, trading_days_held)
         if rotation:
-            portfolio_state = confirm_and_execute_rotation(rotation, portfolio_state, scenario)
+            portfolio_state = confirm_and_execute_rotation(rotation, portfolio_state, scenario, as_of_date,
+                                                            trade_log_entries)
     else:
         print("No candidates today.")
 
@@ -488,7 +536,10 @@ if __name__ == "__main__":
     choice = input("> ").strip().lower()
     if choice == "y":
         save_portfolio(portfolio_state, scenario)
-        log_daily_snapshot(portfolio_state, scenario, price_data=price_data)
+        log_daily_snapshot(portfolio_state, scenario, as_of=as_of_date, price_data=price_data)
+        for entry in trade_log_entries:
+            log_trade(scenario, entry["date"], entry["ticker"], entry["action"], entry["shares"],
+                       entry["price"], entry["reason"], entry["shares_after"])
 
         vault_lines = []
         if exit_candidates:

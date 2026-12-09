@@ -204,7 +204,8 @@ def test_confirm_and_record_writes_approved_entry(mock_input):
         {"ticker": "Y", "sector": "Energy", "close": 20.0, "stop_price": 18.0,
          "shares": 10, "cost": 200.0, "track": "global", "atr14": 1.0},
     ]
-    state = confirm_and_record(shortlist, state, scenario="test_engine")
+    state = confirm_and_record(shortlist, state, scenario="test_engine", as_of_date="2026-01-01",
+                            trade_log_entries=[])
     assert held_tickers(state) == {"Y"}
     assert state["cash"] == 9800.0
 
@@ -218,7 +219,8 @@ def test_confirm_and_execute_exits(mock_input):
     ]}
     exit_candidates = [{"ticker": "Z", "reason": "trend_break", "exit_price": 48.0,
                          "shares": 5, "proceeds": 240.0}]
-    state = confirm_and_execute_exits(exit_candidates, state, scenario="test_engine")
+    state = confirm_and_execute_exits(exit_candidates, state, scenario="test_engine", as_of_date="2026-01-01",
+                                   trade_log_entries=[])
     assert held_tickers(state) == set()
     assert state["cash"] == 10240.0
 
@@ -282,7 +284,8 @@ def test_rotation_fires_when_margin_clears_threshold(mock_input, mock_score_held
     assert rotation["buy"]["ticker"] == "STRONG"
     assert rotation["sell"]["ticker"] == "WEAK"
 
-    state = confirm_and_execute_rotation(rotation, state, scenario="test_engine")
+    state = confirm_and_execute_rotation(rotation, state, scenario="test_engine", as_of_date="2026-01-01",
+                                      trade_log_entries=[])
     assert held_tickers(state) == {"STRONG"}
     assert state["cash"] == 9980.0  # 10000 + 480 (sell proceeds) - 500 (buy cost)
 

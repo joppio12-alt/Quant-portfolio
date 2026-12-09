@@ -7,6 +7,10 @@ log (core.daily_runner.log_daily_snapshot). No network access, so
 opening the dashboard is always fast regardless of whether a profile's
 last run took a while to re-pull price history.
 
+The one exception is fetch_live_prices(), used only by the scenario
+detail screen's own Refresh button -- everything else here stays
+read-only/offline.
+
 Requires Python 3.10+ (uses the `X | None` union syntax and `dict[...]`
 generics below).
 """
@@ -82,6 +86,24 @@ class ScenarioSnapshot:
                 curve.append((row["date"], float(mv)))
         return curve
 
+    @property
+    def max_drawdown_pct(self) -> float | None:
+        """Largest peak-to-trough decline in the equity curve, as a
+        negative percentage (e.g. -8.3 means an 8.3% drawdown at some
+        point). None if there's not enough history yet."""
+        curve = self.equity_curve()
+        if len(curve) < 2:
+            return None
+        peak = curve[0][1]
+        max_dd = 0.0
+        for _, value in curve:
+            if value > peak:
+                peak = value
+            if peak > 0:
+                dd = (value - peak) / peak
+                max_dd = min(max_dd, dd)
+        return max_dd * 100.0
+
 
 def _daily_log_path(scenario: str) -> Path:
     return DATA_DIR / f"daily_log_{scenario}.csv"
@@ -122,6 +144,26 @@ def load_all() -> dict[str, ScenarioSnapshot]:
 def vault_note_path(config_entry: dict, as_of: str = None) -> Path:
     as_of = as_of or datetime.date.today().isoformat()
     return VAULT_DIR / config_entry["vault_subpath"] / f"{as_of}.md"
+
+
+def fetch_live_prices(tickers: list) -> dict:
+    """The ONE function in this module that touches the network/price
+    cache rather than just reading already-committed files -- used by
+    the scenario detail screen's own Refresh, never by the overview
+    screen. Returns {ticker: OHLC DataFrame}, same shape current_value()
+    expects. A small min_lookback_days is enough since we only read the
+    latest Close -- the shared price cache is usually already warm from
+    the day's runner cycle anyway."""
+    if not tickers:
+        return {}
+    from core.price_cache import get_price_history
+    return get_price_history(tickers, min_lookback_days=5)
+
+
+def latest_close(prices_df) -> float | None:
+    if prices_df is None or len(prices_df) == 0:
+        return None
+    return float(prices_df["Close"].iloc[-1])
 
 
 if __name__ == "__main__":
