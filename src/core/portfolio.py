@@ -20,9 +20,23 @@ Position sizing operations:
   entry_date. Profile 1's exit logic and rotation never call these, so
   its stop/ATR/holding-period calculations are unaffected.
 
+Transaction fees: every mutator below takes an optional `fee: float =
+0.0` parameter. A buy's fee is added to that position's stored "cost"
+(so cost-basis/P&L accounting reflects the real amount actually spent);
+a sell's fee is subtracted from the cash proceeds credited. `entry_price`
+for add_position stays the raw fill price (unaffected by fee -- it's
+used for stop/ATR math, which needs the real market price); for
+add_to_position it's part of the weighted-average cost basis by design
+(see above), so a fee naturally nudges it slightly, consistent with
+that function's own documented behavior. Defaulting fee to 0.0 means
+any existing caller that doesn't pass one behaves exactly as before --
+this was a late addition (2026-12-10) after discovering the live
+runners filtered trades by estimated fee but never actually charged it.
+
 Valuation:
-- total_invested: cost basis (what was paid) for every open position --
-  never changes with the market, only with add/trim/remove operations.
+- total_invested: cost basis (what was paid, fees included where passed)
+  for every open position -- never changes with the market, only with
+  add/trim/remove operations.
 - current_value / unrealized_pnl: mark-to-market valuation, using
   whatever price_data (ticker -> OHLC DataFrame) the caller already
   fetched. cash + total_invested() is NOT the portfolio's real value --
@@ -124,8 +138,8 @@ def _find_position(state: dict, ticker: str) -> dict:
 
 def add_position(state: dict, ticker: str, sector: str, entry_date: str,
                   entry_price: float, shares: int, stop_price: float = None,
-                  track: str = None, atr_at_entry: float = None) -> dict:
-    cost = shares * entry_price
+                  track: str = None, atr_at_entry: float = None, fee: float = 0.0) -> dict:
+    cost = shares * entry_price + fee
     state["positions"].append({
         "ticker": ticker,
         "sector": sector,
@@ -149,15 +163,15 @@ def update_highest_close(state: dict, ticker: str, highest_close: float) -> dict
     return state
 
 
-def remove_position(state: dict, ticker: str, exit_price: float) -> dict:
+def remove_position(state: dict, ticker: str, exit_price: float, fee: float = 0.0) -> dict:
     position = _find_position(state, ticker)
-    proceeds = position["shares"] * exit_price
+    proceeds = position["shares"] * exit_price - fee
     state["cash"] += proceeds
     state["positions"] = [p for p in state["positions"] if p["ticker"] != ticker]
     return state
 
 
-def add_to_position(state: dict, ticker: str, additional_shares: int, price: float) -> dict:
+def add_to_position(state: dict, ticker: str, additional_shares: int, price: float, fee: float = 0.0) -> dict:
     """Grows an existing position by `additional_shares` bought at `price`.
     Recomputes entry_price as the new weighted-average cost per share;
     entry_date, stop_price, track, atr_at_entry and highest_close are left
@@ -166,7 +180,7 @@ def add_to_position(state: dict, ticker: str, additional_shares: int, price: flo
     if additional_shares <= 0:
         raise ValueError(f"additional_shares must be positive, got {additional_shares}")
     position = _find_position(state, ticker)
-    additional_cost = additional_shares * price
+    additional_cost = additional_shares * price + fee
     position["shares"] += additional_shares
     position["cost"] += additional_cost
     position["entry_price"] = position["cost"] / position["shares"]
@@ -174,13 +188,14 @@ def add_to_position(state: dict, ticker: str, additional_shares: int, price: flo
     return state
 
 
-def trim_position(state: dict, ticker: str, shares_to_sell: int, price: float) -> dict:
+def trim_position(state: dict, ticker: str, shares_to_sell: int, price: float, fee: float = 0.0) -> dict:
     """Shrinks an existing position by `shares_to_sell` at `price`,
     reducing its cost basis proportionally so entry_price (the weighted-
-    average cost per share) is unchanged by the trim. Raises if
-    shares_to_sell isn't positive, is >= the position's current shares
-    (use remove_position for a full exit), or no position is open for
-    ticker."""
+    average cost per share) is unchanged by the trim -- the fee reduces
+    cash proceeds only, never the remaining position's cost basis.
+    Raises if shares_to_sell isn't positive, is >= the position's
+    current shares (use remove_position for a full exit), or no
+    position is open for ticker."""
     if shares_to_sell <= 0:
         raise ValueError(f"shares_to_sell must be positive, got {shares_to_sell}")
     position = _find_position(state, ticker)
@@ -190,18 +205,19 @@ def trim_position(state: dict, ticker: str, shares_to_sell: int, price: float) -
             f"for {ticker} -- use remove_position for a full exit"
         )
     avg_cost_per_share = position["cost"] / position["shares"]
-    proceeds = shares_to_sell * price
+    proceeds = shares_to_sell * price - fee
     position["cost"] -= shares_to_sell * avg_cost_per_share
     position["shares"] -= shares_to_sell
     state["cash"] += proceeds
     return state
 
 
-def resize_position(state: dict, ticker: str, target_shares: int, price: float) -> dict:
+def resize_position(state: dict, ticker: str, target_shares: int, price: float, fee: float = 0.0) -> dict:
     """Convenience wrapper that moves an existing position's share count
     to target_shares at `price`, choosing add_to_position, trim_position,
     or (if target_shares <= 0) remove_position as needed. A no-op if
-    target_shares already equals the current share count. Raises if no
+    target_shares already equals the current share count (fee is NOT
+    charged on a no-op -- nothing was actually traded). Raises if no
     position is open for ticker -- this never opens a new position."""
     position = _find_position(state, ticker)
     current_shares = position["shares"]
@@ -210,10 +226,10 @@ def resize_position(state: dict, ticker: str, target_shares: int, price: float) 
     if target_shares == current_shares:
         return state
     if target_shares <= 0:
-        return remove_position(state, ticker, price)
+        return remove_position(state, ticker, price, fee=fee)
     if target_shares > current_shares:
-        return add_to_position(state, ticker, target_shares - current_shares, price)
-    return trim_position(state, ticker, current_shares - target_shares, price)
+        return add_to_position(state, ticker, target_shares - current_shares, price, fee=fee)
+    return trim_position(state, ticker, current_shares - target_shares, price, fee=fee)
 
 
 if __name__ == "__main__":

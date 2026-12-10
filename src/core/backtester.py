@@ -61,17 +61,7 @@ WARMUP_BUFFER_DAYS = 400
 TRADING_DAYS_PER_YEAR = 252
 BENCHMARK_TOTAL_RETURN = {"europe": "EXW1.DE", "global": "SPY"}
 
-
-def commission_for(ticker: str, track: str) -> float:
-    if track == "global":
-        return 1.00
-    if ticker.endswith(".AS") or ticker.endswith(".BR"):
-        return 2.00
-    return 3.90
-
-
-def fx_fee_for(track: str, trade_value: float) -> float:
-    return trade_value * 0.0025 if track == "global" else 0.0
+from core.daily_runner import commission_for, fx_fee_for
 
 
 def _precompute_indicators(raw_history: dict, universe: dict, regime_benchmarks: dict, config: dict) -> dict:

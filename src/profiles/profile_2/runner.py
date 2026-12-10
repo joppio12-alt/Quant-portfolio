@@ -51,6 +51,19 @@ inside the same `if choice == "y":` block that saves everything else.
 A discarded run must leave no trace, same as save_portfolio/
 log_daily_snapshot/the vault note, so nothing calls log_trade directly
 at the point a trade is computed.
+
+Transaction fees (added 2026-12-10): every executed trade now also
+charges core.daily_runner's commission_for/fx_fee_for fee model against
+cash, via core.portfolio's fee= parameter -- previously this file never
+charged a fee at all (no cost filter either, unlike Profile 1/3). Since
+this runner never stored a "track" (europe/global) field on positions
+it opened (unlike Profile 1/3), there's nothing reliable to read off an
+existing held position for this -- _track_for() below derives it fresh
+each run from the current universe's europe list instead, which works
+for old and new positions alike. New BUY entries now also store
+track=... on the position going forward, for consistency with the
+other profiles, though nothing here depends on that being present.
+Fixed going forward only -- past committed state/logs are untouched.
 """
 
 import argparse
@@ -63,7 +76,7 @@ from core.portfolio import (
     current_value, unrealized_pnl,
 )
 from core.price_cache import get_price_history
-from core.daily_runner import load_latest_universe, log_daily_snapshot
+from core.daily_runner import load_latest_universe, log_daily_snapshot, commission_for, fx_fee_for
 from core.vault_log import write_vault_log
 from core.trade_log import log_trade
 from profiles.profile_2.screener import screen_tickers
@@ -110,6 +123,14 @@ def run(scenario):
     universe = load_latest_universe()
     all_tickers = list(set(universe["europe"] + universe["global"]))
     sectors = universe.get("sectors", {})
+    europe_set = set(universe["europe"])
+
+    def _track_for(ticker):
+        """Derived fresh from the current universe rather than read off a
+        stored position field -- this runner never stored "track" on
+        positions before 2026-12-10 (unlike Profile 1/3), so it works for
+        held positions opened before this fix just as well as new ones."""
+        return "europe" if ticker in europe_set else "global"
 
     print("\nScreening universe (zero-token)...")
     flagged = screen_tickers(all_tickers)
@@ -154,8 +175,10 @@ def run(scenario):
         if decision.get("decision") == "SELL" and decision.get("confidence") != "low":
             shares_before = positions_by_ticker[ticker]["shares"]
             exit_price = _current_price(price_data, ticker)
-            print(f"\nSELL {ticker} ({decision['confidence']} confidence) @ {exit_price:.2f}")
-            remove_position(portfolio_state, ticker, exit_price)
+            track = _track_for(ticker)
+            fee = commission_for(ticker, track) + fx_fee_for(track, shares_before * exit_price)
+            print(f"\nSELL {ticker} ({decision['confidence']} confidence) @ {exit_price:.2f} (fee ~{fee:.2f})")
+            remove_position(portfolio_state, ticker, exit_price, fee=fee)
             trade_log_entries.append({
                 "date": as_of_date, "ticker": ticker, "action": "exit",
                 "shares": shares_before, "price": exit_price,
@@ -175,9 +198,11 @@ def run(scenario):
             fraction = TRIM_TARGET_FRACTION[decision["confidence"]]
             target_shares = int(current_shares * fraction)
             if target_shares < current_shares:
+                track = _track_for(ticker)
+                fee = commission_for(ticker, track) + fx_fee_for(track, (current_shares - target_shares) * price)
                 print(f"\nTRIM {ticker} ({decision['confidence']} confidence) @ {price:.2f} -- "
-                      f"{current_shares} -> {target_shares} shares")
-                resize_position(portfolio_state, ticker, target_shares, price)
+                      f"{current_shares} -> {target_shares} shares (fee ~{fee:.2f})")
+                resize_position(portfolio_state, ticker, target_shares, price, fee=fee)
                 trade_log_entries.append({
                     "date": as_of_date, "ticker": ticker, "action": "trim",
                     "shares": current_shares - target_shares, "price": price,
@@ -240,11 +265,14 @@ def run(scenario):
                 print(f"  SKIP {c['ticker']} ({c['kind']}) -- allocation EUR {allocation:.2f} "
                       f"too small for one share @ {price:.2f}")
                 continue
+            track = _track_for(c["ticker"])
+            fee = commission_for(c["ticker"], track) + fx_fee_for(track, shares * price)
             if c["kind"] == "buy":
                 sector = sectors.get(c["ticker"], "Unknown")
                 print(f"  BUY {c['ticker']} ({c['confidence']} confidence) -- "
-                      f"{shares} shares @ {price:.2f} = EUR {shares * price:.2f}")
-                add_position(portfolio_state, c["ticker"], sector, as_of_date, price, shares)
+                      f"{shares} shares @ {price:.2f} = EUR {shares * price:.2f} (fee ~{fee:.2f})")
+                add_position(portfolio_state, c["ticker"], sector, as_of_date, price, shares,
+                             track=track, fee=fee)
                 trade_log_entries.append({
                     "date": as_of_date, "ticker": c["ticker"], "action": "entry",
                     "shares": shares, "price": price,
@@ -257,8 +285,8 @@ def run(scenario):
                 new_target = position["shares"] + shares
                 print(f"  ADD {c['ticker']} ({c['confidence']} confidence) -- "
                       f"+{shares} shares @ {price:.2f} = EUR {shares * price:.2f} "
-                      f"(now {new_target} shares)")
-                resize_position(portfolio_state, c["ticker"], new_target, price)
+                      f"(now {new_target} shares, fee ~{fee:.2f})")
+                resize_position(portfolio_state, c["ticker"], new_target, price, fee=fee)
                 trade_log_entries.append({
                     "date": as_of_date, "ticker": c["ticker"], "action": "add",
                     "shares": shares, "price": price,
