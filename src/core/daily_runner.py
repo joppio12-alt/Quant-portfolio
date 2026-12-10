@@ -51,6 +51,31 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 
 
+# ---------------------------------------------------------------------
+# Transaction cost model (moved here 2026-12-10, from core/backtester.py
+# -- core/backtester.py now imports these FROM here instead of defining
+# its own copy; it already imports several other things from this
+# module, so this is the only direction that avoids a circular import).
+#
+# Previously defined but never actually applied anywhere in this file:
+# the fee only ever existed in the backtester's replay, never in live
+# trading, so every live profile 1 commit so far has recorded trades at
+# their raw shares*price with no commission/FX cost deducted at all.
+# Fixed going forward only -- past committed state/logs are left as-is.
+# ---------------------------------------------------------------------
+
+def commission_for(ticker: str, track: str) -> float:
+    if track == "global":
+        return 1.00
+    if ticker.endswith(".AS") or ticker.endswith(".BR"):
+        return 2.00
+    return 3.90
+
+
+def fx_fee_for(track: str, trade_value: float) -> float:
+    return trade_value * 0.0025 if track == "global" else 0.0
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the daily trading engine for a given scenario.")
     parser.add_argument("--scenario", default=SCENARIO,
@@ -89,6 +114,7 @@ def check_open_positions(portfolio_state: dict, price_data: dict, check_exit) ->
         if result["exit"]:
             exit_candidates.append({
                 "ticker": ticker,
+                "track": position["track"],
                 "reason": result["reason"],
                 "exit_price": round(result["exit_price"], 2),
                 "shares": position["shares"],
@@ -111,13 +137,14 @@ def confirm_and_execute_exits(exit_candidates: list, portfolio_state: dict, scen
 
     for e in exit_candidates:
         if e["ticker"] in approved_tickers:
-            portfolio_state = remove_position(portfolio_state, e["ticker"], e["exit_price"])
+            fee = commission_for(e["ticker"], e["track"]) + fx_fee_for(e["track"], e["proceeds"])
+            portfolio_state = remove_position(portfolio_state, e["ticker"], e["exit_price"], fee=fee)
             trade_log_entries.append({
                 "date": as_of_date, "ticker": e["ticker"], "action": "exit",
                 "shares": e["shares"], "price": e["exit_price"],
                 "reason": e["reason"], "shares_after": 0,
             })
-            print(f"Recorded exit: {e['ticker']}")
+            print(f"Recorded exit: {e['ticker']} (fee ~{fee:.2f})")
 
     return portfolio_state
 
@@ -214,6 +241,14 @@ def select_shortlist(ranked_candidates: list, portfolio_state: dict, portfolio_v
       weak HELD position for a new one, which isn't a meaningful
       concept for a ticker that's already held.
 
+    Note: this cash-reserve gating uses each candidate's pre-fee "cost"
+    (shares*price), same as core/backtester.py's own select_shortlist
+    call -- the fee is only actually charged at execution time
+    (confirm_and_record/confirm_and_pyramid), consistent with how the
+    already-validated backtester treats it, rather than introducing a
+    stricter live-only reserve check that would make live and
+    backtested behavior diverge.
+
     Returns (shortlist, pyramid_candidates, blocked)."""
     already_held = held_tickers(portfolio_state)
     running_count = position_count(portfolio_state)
@@ -257,6 +292,7 @@ def confirm_and_record(shortlist: list, portfolio_state: dict, scenario: str, as
 
     for c in shortlist:
         if c["ticker"] in approved_tickers:
+            fee = commission_for(c["ticker"], c["track"]) + fx_fee_for(c["track"], c["shares"] * c["close"])
             portfolio_state = add_position(
                 portfolio_state,
                 ticker=c["ticker"],
@@ -267,13 +303,17 @@ def confirm_and_record(shortlist: list, portfolio_state: dict, scenario: str, as
                 stop_price=c["stop_price"],
                 track=c["track"],
                 atr_at_entry=c["atr14"],
+                fee=fee,
             )
+            score = c.get("score")
+            adx = c.get("adx14")
+            reason = f"score={score:.2f}, ADX={adx:.1f}" if score is not None and adx is not None else "new entry"
             trade_log_entries.append({
                 "date": as_of_date, "ticker": c["ticker"], "action": "entry",
                 "shares": c["shares"], "price": c["close"],
-                "reason": f"score={c['score']:.2f}, ADX={c['adx14']:.1f}", "shares_after": c["shares"],
+                "reason": reason, "shares_after": c["shares"],
             })
-            print(f"Recorded entry: {c['ticker']}")
+            print(f"Recorded entry: {c['ticker']} (fee ~{fee:.2f})")
 
     return portfolio_state
 
@@ -293,14 +333,15 @@ def confirm_and_pyramid(pyramid_candidates: list, portfolio_state: dict, scenari
     for c in pyramid_candidates:
         position = next(p for p in portfolio_state["positions"] if p["ticker"] == c["ticker"])
         shares_before = position["shares"]
-        add_to_position(portfolio_state, c["ticker"], c["shares"], c["close"])
+        fee = commission_for(c["ticker"], c["track"]) + fx_fee_for(c["track"], c["shares"] * c["close"])
+        add_to_position(portfolio_state, c["ticker"], c["shares"], c["close"], fee=fee)
         trade_log_entries.append({
             "date": as_of_date, "ticker": c["ticker"], "action": "add",
             "shares": c["shares"], "price": c["close"],
             "reason": f"pyramid add, score={c['score']:.2f}", "shares_after": shares_before + c["shares"],
         })
         print(f"Added to {c['ticker']}: +{c['shares']} shares @ {c['close']} "
-              f"(now {shares_before + c['shares']} shares)")
+              f"(now {shares_before + c['shares']} shares, fee ~{fee:.2f})")
     return portfolio_state
 
 
@@ -323,35 +364,23 @@ def score_held_position(position: dict, price_data: dict, benchmarks: dict, scor
 def evaluate_rotation(blocked_candidates: list, portfolio_state: dict, price_data: dict,
                     benchmarks: dict, scoring_params: tuple, trading_days_held) -> dict:
     if not blocked_candidates or not portfolio_state["positions"]:
-        print(f"  [rotation debug] skipping: {len(blocked_candidates)} blocked, "
-              f"{len(portfolio_state['positions'])} open position(s)")
         return None
-
-    print(f"  [rotation debug] top blocked candidate: {blocked_candidates[0]['ticker']} "
-          f"score={blocked_candidates[0]['score']:.2f}")
 
     eligible_held = []
     for position in portfolio_state["positions"]:
         days = trading_days_held(position["entry_date"])
-        eligible = days >= MIN_HOLDING_DAYS_FOR_ROTATION
-        result = score_held_position(position, price_data, benchmarks, scoring_params) if eligible else None
-        score_str = f"score={result[0]:.2f}" if result else "not scored"
-        print(f"  [rotation debug] held {position['ticker']}: entry_date={position['entry_date']}, "
-              f"trading_days_held={days}, eligible={eligible}, {score_str}")
-        if result is not None:
-            held_score, held_close = result
-            eligible_held.append((position, held_score, held_close))
+        if days >= MIN_HOLDING_DAYS_FOR_ROTATION:
+            result = score_held_position(position, price_data, benchmarks, scoring_params)
+            if result is not None:
+                held_score, held_close = result
+                eligible_held.append((position, held_score, held_close))
 
     if not eligible_held:
-        print("  [rotation debug] no eligible held positions (none have hit the "
-              f"{MIN_HOLDING_DAYS_FOR_ROTATION}-day minimum) -- rotation cannot fire today")
         return None
 
     weakest_position, weakest_score, weakest_close = min(eligible_held, key=lambda x: x[1])
     best_blocked = blocked_candidates[0]
     margin = best_blocked["score"] - weakest_score
-    print(f"  [rotation debug] weakest eligible held: {weakest_position['ticker']} score={weakest_score:.2f} "
-          f"-- margin to best blocked = {margin:.2f} (need >= {ROTATION_SCORE_MARGIN})")
 
     if margin >= ROTATION_SCORE_MARGIN:
         return {
@@ -371,19 +400,24 @@ def confirm_and_execute_rotation(rotation: dict, portfolio_state: dict, scenario
     print(f"\nRotation opportunity: {buy['ticker']} (score={buy['score']:.2f}) would replace "
           f"{sell['ticker']} (score={rotation['sell_score']:.2f}) -- margin {margin:.2f} (auto-approved).")
 
+    sell_fee = commission_for(sell["ticker"], sell["track"]) + fx_fee_for(
+        sell["track"], rotation["sell_price"] * sell["shares"])
+    buy_fee = commission_for(buy["ticker"], buy["track"]) + fx_fee_for(buy["track"], buy["cost"])
+
     # Affordability check -- without this, a rotation buy could be sized
     # against stale/mark-to-market portfolio value that cash on hand
     # doesn't actually support, driving cash negative. Only proceed if
-    # the buy is covered by what the sell actually frees up.
-    sell_proceeds = rotation["sell_price"] * sell["shares"]
+    # the buy (now fee-inclusive) is covered by what the sell actually
+    # frees up (also fee-inclusive).
+    sell_proceeds = rotation["sell_price"] * sell["shares"] - sell_fee
     cash_after_sell = portfolio_state["cash"] + sell_proceeds
-    if buy["cost"] > cash_after_sell:
-        print(f"Rotation aborted: buying {buy['ticker']} would cost {buy['cost']:.2f} "
+    if buy["cost"] + buy_fee > cash_after_sell:
+        print(f"Rotation aborted: buying {buy['ticker']} would cost {buy['cost'] + buy_fee:.2f} (incl. fee) "
               f"but only {cash_after_sell:.2f} would be available after selling "
-              f"{sell['ticker']}. Skipping -- no partial swap, no cash overdraft.")
+              f"{sell['ticker']} (net of its own fee). Skipping -- no partial swap, no cash overdraft.")
         return portfolio_state
 
-    portfolio_state = remove_position(portfolio_state, sell["ticker"], rotation["sell_price"])
+    portfolio_state = remove_position(portfolio_state, sell["ticker"], rotation["sell_price"], fee=sell_fee)
     trade_log_entries.append({
         "date": as_of_date, "ticker": sell["ticker"], "action": "rotation_sell",
         "shares": sell["shares"], "price": rotation["sell_price"],
@@ -399,13 +433,15 @@ def confirm_and_execute_rotation(rotation: dict, portfolio_state: dict, scenario
         stop_price=buy["stop_price"],
         track=buy["track"],
         atr_at_entry=buy["atr14"],
+        fee=buy_fee,
     )
     trade_log_entries.append({
         "date": as_of_date, "ticker": buy["ticker"], "action": "rotation_buy",
         "shares": buy["shares"], "price": buy["close"],
         "reason": f"rotated in from {sell['ticker']} (margin {margin:.2f})", "shares_after": buy["shares"],
     })
-    print(f"Rotation executed: sold {sell['ticker']}, bought {buy['ticker']}")
+    print(f"Rotation executed: sold {sell['ticker']} (fee ~{sell_fee:.2f}), "
+          f"bought {buy['ticker']} (fee ~{buy_fee:.2f})")
     return portfolio_state
 
 

@@ -195,6 +195,10 @@ def test_select_shortlist_respects_sector_cap_and_cash_reserve():
 # prompt. There is deliberately no "declines everything" test here
 # anymore -- that behavior was intentionally removed from the engine,
 # not a regression to guard against.
+#
+# Both cash assertions below are fee-inclusive (2026-12-10): commission_for/
+# fx_fee_for are now actually charged against cash via core.portfolio's
+# fee= parameter, not just used to filter candidates beforehand.
 # ---------------------------------------------------------------------
 
 @patch("builtins.input", return_value="all")
@@ -207,7 +211,8 @@ def test_confirm_and_record_writes_approved_entry(mock_input):
     state = confirm_and_record(shortlist, state, scenario="test_engine", as_of_date="2026-01-01",
                             trade_log_entries=[])
     assert held_tickers(state) == {"Y"}
-    assert state["cash"] == 9800.0
+    # cost 200 + fee (commission 1.00 + fx 200*0.0025=0.50 = 1.50) = 201.50
+    assert state["cash"] == 9798.5
 
 
 @patch("builtins.input", return_value="all")
@@ -217,12 +222,16 @@ def test_confirm_and_execute_exits(mock_input):
          "shares": 5, "cost": 250.0, "stop_price": 45.0, "track": "global",
          "atr_at_entry": 1.0, "highest_close": 50.0},
     ]}
-    exit_candidates = [{"ticker": "Z", "reason": "trend_break", "exit_price": 48.0,
+    # "track" is included here because check_open_positions() now always
+    # adds it to each exit_candidate dict, so confirm_and_execute_exits can
+    # compute the fee -- this test builds the dict by hand, so it must match.
+    exit_candidates = [{"ticker": "Z", "track": "global", "reason": "trend_break", "exit_price": 48.0,
                          "shares": 5, "proceeds": 240.0}]
     state = confirm_and_execute_exits(exit_candidates, state, scenario="test_engine", as_of_date="2026-01-01",
                                    trade_log_entries=[])
     assert held_tickers(state) == set()
-    assert state["cash"] == 10240.0
+    # proceeds 240 - fee (commission 1.00 + fx 240*0.0025=0.60 = 1.60) = 238.40
+    assert state["cash"] == 10238.4
 
 
 # ---------------------------------------------------------------------
@@ -287,7 +296,10 @@ def test_rotation_fires_when_margin_clears_threshold(mock_input, mock_score_held
     state = confirm_and_execute_rotation(rotation, state, scenario="test_engine", as_of_date="2026-01-01",
                                       trade_log_entries=[])
     assert held_tickers(state) == {"STRONG"}
-    assert state["cash"] == 9980.0  # 10000 + 480 (sell proceeds) - 500 (buy cost)
+    # sell: 480 proceeds - fee (1.00 + 480*0.0025=1.20 = 2.20) = 477.80
+    # buy: 500 cost + fee (1.00 + 500*0.0025=1.25 = 2.25) = 502.25
+    # 10000 + 477.80 - 502.25 = 9975.55
+    assert state["cash"] == 9975.55
 
 
 @patch("core.daily_runner.score_held_position", return_value=(1.0, 48.0))

@@ -1,12 +1,20 @@
 """
 profiles/profile_3/runner.py
 
-Weekly(-ish) entrypoint for Profile 3 (The Full In-Depth Quant). Follows
-the same standalone-runner pattern as profiles/profile_2/runner.py --
-Profile 3's flow (four factor sleeves -> regime-aware HRP sizing) doesn't
-fit daily_runner.py's generic position-based abstraction
-(add_entry_signal/check_exit/trading_days_held), built for Profile 1's
-single-ticker trend model, so it isn't registered in PROFILE_REGISTRY.
+Daily entrypoint for Profile 3 (The Full In-Depth Quant), meant to be
+invoked every day from the same launcher as Profile 1 (core/run_daily.py
+--profiles 1 3). Previously run by hand on a "weekly(-ish)" cadence with
+a staleness check gating anything more frequent -- changed 2026-12-10 to
+run its full cycle on every invocation instead, matching Profile 1's
+daily cadence. Each of the four sleeves still only actually rebalances
+on its own clock (see sleeves.py); what changed is that this module no
+longer skips the sizing/trade-diff/commit-prompt steps between those
+rebalances. Follows the same standalone-runner pattern as
+profiles/profile_2/runner.py -- Profile 3's flow (four factor sleeves ->
+regime-aware HRP sizing) doesn't fit daily_runner.py's generic
+position-based abstraction (add_entry_signal/check_exit/
+trading_days_held), built for Profile 1's single-ticker trend model, so
+it isn't registered in PROFILE_REGISTRY.
 
 Cycle, each run:
   1. Load the universe + current portfolio state, download enough price
@@ -23,7 +31,12 @@ Cycle, each run:
      giving the combined MEMBERSHIP (and a naive within-sleeve weight
      that sizing then overrides).
   4. sizing.size_portfolio() -- regime-aware HRP over that membership.
-     This is the actual weight the portfolio trades to.
+     This is the actual weight the portfolio sizes toward. It is
+     recomputed every cycle (cheap, keeps the regime-persistence
+     counter and raw HRP solution current even on a quiet day), but --
+     see the rebalance-event gating below, added 2026-12-10 -- a fresh
+     weights vector does NOT by itself mean existing positions get
+     retraded.
   5. reflection.maybe_reflect() -- bounded sanity check against the
      Obsidian persona doc, computed BEFORE the commit prompt so a
      FLAGGED/UNAVAILABLE result is visible to the human in the loop
@@ -32,6 +45,38 @@ Cycle, each run:
   6. Diff target weights against current holdings and trade the
      difference, then the same single commit/discard gate every other
      profile uses.
+
+Rebalance-event gating for trims/top-ups (added 2026-12-10): per the
+design doc (claude/profile-3-quant-research.md, "Reconciling differing
+rebalance cadences") and the persona doc's own stated principles
+("Respect regime, but earn the complexity" / "Trade the signal, not the
+whole rebalance, at once"), the sizing layer is only supposed to
+actually retrade a position when something has genuinely changed --
+either a sleeve's own clock just fired (membership changed), or the
+regime-persistence gate just confirmed a real regime change (Costa &
+Kwon's own best-performing variant, "dynamic rebalancing," is exactly
+this: only rebalance when a regime change is confirmed persistent, not
+on every single-period signal flicker). Before this fix, switching this
+module to run daily (instead of the old weekly-ish staleness-gated
+cadence) meant sizing's regime-HMM-plus-HRP solution was being refit
+AND retraded every single day regardless -- since that solution is
+naturally noisy day to day on a 2-year factor-return lookback, this
+produced constant small trims/top-ups of positions nothing had actually
+happened to, each paying a transaction fee, which is what drove the
+-10.62% CAGR backtest result on 2026-12-10 (2343 trims + 773 top-ups
+against only 1597 entries and 87 exits over ~3.5 simulated years --
+almost all of that churn was sizing noise, not real membership or
+regime activity). A rebalance EVENT this cycle is defined as: at least
+one sleeve actually rebalanced (sleeve_diagnostics[name]["rebalanced"]
+is True for any sleeve), OR sizing_diagnostics["regime_changed_confirmed"]
+is True. Only on such a cycle do compute_trims/compute_topup_candidates
+run at all; otherwise every currently-held position is left exactly as
+it is. This does not affect EXITS or brand-new ENTRIES at all -- both
+are already intrinsically tied to sleeve membership changes (a ticker
+can only leave or join the target set when some sleeve's own clock just
+fired), so they only ever occur on a day that's already a rebalance
+event by this same definition; the gating only ever suppresses
+resizing of a continuing position on an otherwise-quiet day.
 
 Three trade categories come out of that diff, using core/portfolio.py's
 add_position/remove_position (whole position) and add_to_position/
@@ -45,7 +90,8 @@ trim_position/resize_position (partial resize of an existing position):
     there's no reason to gate it behind the cash-reserve/priority logic
     below. UNLESS the trim itself is too small to clear the transaction-
     cost filter, in which case the position is left at its current size
-    this cycle.
+    this cycle. Only computed at all on a rebalance-event cycle (see
+    above).
   - NEW ENTRIES and TOP-UPS compete for the same limited cash, so they're
     merged into one priority queue ranked by target weight, highest-
     conviction first (Arnott/Li/Linnainmaa priority-best logic), and
@@ -54,7 +100,9 @@ trim_position/resize_position (partial resize of an existing position):
     in the queue are still attempted. New entries use add_position; a
     top-up on a currently-held ticker uses resize_position so its cost
     basis becomes the correct weighted-average rather than a second,
-    separate lot.
+    separate lot. Top-ups are only computed at all on a rebalance-event
+    cycle (see above); new entries are unaffected by the gating (see
+    above) since they only ever arise on such a cycle anyway.
 
 Every candidate trade (new entry, top-up, or trim) is also passed through
 a transaction-cost filter (_passes_cost_filter) before being considered --
@@ -324,7 +372,14 @@ def compute_trims(held, target_tickers, weights, price_data, positions_by_ticker
     case the position is left at its current size for this cycle. Returns
     (trims, skipped); each trim carries the ticker's new target_shares for
     resize_position to apply. `skipped` entries are full descriptive
-    strings (no-price-data or cost-filtered), not bare tickers."""
+    strings (no-price-data or cost-filtered), not bare tickers.
+
+    Caller (run()) only invokes this at all on a rebalance-event cycle --
+    see this module's docstring, "Rebalance-event gating for
+    trims/top-ups" -- so this function itself is unchanged and unaware
+    of that gating; it just computes whatever a fresh weights vector
+    implies, same as before.
+    """
     trims = []
     skipped = []
     for ticker in sorted(held & target_tickers):
@@ -356,7 +411,14 @@ def compute_topup_candidates(held, target_tickers, weights, price_data, position
     """Held tickers still in the target membership whose target weight now
     implies MORE shares than currently held -- candidates to add to,
     competing for cash on the same priority footing as brand-new entries.
-    Returns (candidates, skipped), sorted highest target weight first."""
+    Returns (candidates, skipped), sorted highest target weight first.
+
+    Caller (run()) only invokes this at all on a rebalance-event cycle --
+    see this module's docstring, "Rebalance-event gating for
+    trims/top-ups" -- so this function itself is unchanged and unaware
+    of that gating; it just computes whatever a fresh weights vector
+    implies, same as before.
+    """
     candidates = []
     skipped = []
     for ticker in sorted(held & target_tickers):
@@ -462,8 +524,28 @@ def run(scenario, force_refresh_fundamentals=False):
     weights = pd.Series(weights, dtype=float)
     if sizing_diagnostics.get("note"):
         print(f"  note: {sizing_diagnostics['note']}")
-    if sizing_diagnostics.get("fallback_used"):
+    if sizing_diagnostics.get("used_static_fallback_covariance"):
         print("  (regime-aware covariance unavailable this cycle -- fell back to plain static covariance)")
+
+    # ---- Rebalance-event gating for trims/top-ups (added 2026-12-10) ----
+    # See this module's docstring for the full rationale. Entries/exits
+    # are untouched by this -- they only ever arise on a cycle where some
+    # sleeve's own clock just fired anyway, which already makes that
+    # cycle a rebalance event by this same definition.
+    sleeve_rebalanced_this_cycle = any(diag["rebalanced"] for diag in sleeve_diagnostics.values())
+    regime_changed_this_cycle = bool(sizing_diagnostics.get("regime_changed_confirmed", False))
+    rebalance_event = sleeve_rebalanced_this_cycle or regime_changed_this_cycle
+
+    triggers = []
+    if rebalance_event:
+        if sleeve_rebalanced_this_cycle:
+            triggers.append("sleeve membership changed")
+        if regime_changed_this_cycle:
+            triggers.append("regime change confirmed persistent")
+        print(f"  Rebalance event this cycle ({', '.join(triggers)}) -- resizing existing positions.")
+    else:
+        print("  No rebalance trigger this cycle (no sleeve rebalanced, no confirmed regime change) -- "
+              "existing positions left at current size; only membership-driven exits/entries apply.")
 
     print("\nRunning sanity-check reflection (if any sleeve rebalanced)...")
     reflection_result = maybe_reflect(
@@ -493,9 +575,12 @@ def run(scenario, force_refresh_fundamentals=False):
     for ticker in skipped_exits:
         print(f"  Skipping exit for {ticker}: no current price data")
 
-    trims, skipped_trims = compute_trims(
-        held, target_tickers, weights, price_data, positions_by_ticker, portfolio_value,
-    )
+    if rebalance_event:
+        trims, skipped_trims = compute_trims(
+            held, target_tickers, weights, price_data, positions_by_ticker, portfolio_value,
+        )
+    else:
+        trims, skipped_trims = [], []
     for reason in skipped_trims:
         print(f"  Skipping trim for {reason}")
 
@@ -505,9 +590,12 @@ def run(scenario, force_refresh_fundamentals=False):
     for reason in skipped_new:
         print(f"  Skipping new buy candidate {reason}")
 
-    topup_candidates, skipped_topups = compute_topup_candidates(
-        held, target_tickers, weights, price_data, positions_by_ticker, portfolio_value,
-    )
+    if rebalance_event:
+        topup_candidates, skipped_topups = compute_topup_candidates(
+            held, target_tickers, weights, price_data, positions_by_ticker, portfolio_value,
+        )
+    else:
+        topup_candidates, skipped_topups = [], []
     for reason in skipped_topups:
         print(f"  Skipping top-up candidate {reason}")
 
@@ -519,9 +607,10 @@ def run(scenario, force_refresh_fundamentals=False):
     # gate at the end is the actual approval point). Trims are never gated
     # by the cash reserve: shrinking a position can't make cash go negative.
     for e in exits:
+        fee = _estimate_fee(e["ticker"])
         print(f"  SELL {e['ticker']}: {e['shares']} shares @ {e['exit_price']:.2f} "
-              f"(proceeds ~{e['proceeds']:.2f})")
-        remove_position(portfolio_state, e["ticker"], e["exit_price"])
+              f"(proceeds ~{e['proceeds']:.2f}, fee ~{fee:.2f})")
+        remove_position(portfolio_state, e["ticker"], e["exit_price"], fee=fee)
         trade_log_entries.append({
             "date": as_of_date, "ticker": e["ticker"], "action": "exit",
             "shares": e["shares"], "price": e["exit_price"],
@@ -529,9 +618,10 @@ def run(scenario, force_refresh_fundamentals=False):
         })
 
     for t in trims:
+        fee = _estimate_fee(t["ticker"])
         print(f"  TRIM {t['ticker']}: sell {t['shares_sold']} shares @ {t['price']:.2f} "
-              f"(proceeds ~{t['proceeds']:.2f}, down to {t['target_shares']} shares)")
-        resize_position(portfolio_state, t["ticker"], t["target_shares"], t["price"])
+              f"(proceeds ~{t['proceeds']:.2f}, fee ~{fee:.2f}, down to {t['target_shares']} shares)")
+        resize_position(portfolio_state, t["ticker"], t["target_shares"], t["price"], fee=fee)
         trade_log_entries.append({
             "date": as_of_date, "ticker": t["ticker"], "action": "trim",
             "shares": t["shares_sold"], "price": t["price"],
@@ -547,11 +637,12 @@ def run(scenario, force_refresh_fundamentals=False):
     topups_executed = []
     for c in to_execute:
         if c["kind"] == "new":
+            fee = _estimate_fee(c["ticker"])
             print(f"  BUY {c['ticker']} (weight={c['weight']:.3f}): {c['shares']} shares @ "
-                  f"{c['price']:.2f} = {c['cost']:.2f}")
+                  f"{c['price']:.2f} = {c['cost']:.2f} (fee ~{fee:.2f})")
             add_position(
                 portfolio_state, ticker=c["ticker"], sector=c["sector"],
-                entry_date=as_of_date, entry_price=c["price"], shares=c["shares"],
+                entry_date=as_of_date, entry_price=c["price"], shares=c["shares"], fee=fee,
             )
             trade_log_entries.append({
                 "date": as_of_date, "ticker": c["ticker"], "action": "entry",
@@ -561,9 +652,10 @@ def run(scenario, force_refresh_fundamentals=False):
             buys_executed.append(f"**{c['ticker']}** -- {c['shares']} shares @ {c['price']:.2f} "
                                   f"(target weight {c['weight']:.3f})")
         else:  # topup
+            fee = _estimate_fee(c["ticker"])
             print(f"  TOP UP {c['ticker']} (weight={c['weight']:.3f}): +{c['shares']} shares @ "
-                  f"{c['price']:.2f} = {c['cost']:.2f} (up to {c['target_shares']} shares)")
-            resize_position(portfolio_state, c["ticker"], c["target_shares"], c["price"])
+                  f"{c['price']:.2f} = {c['cost']:.2f} (fee ~{fee:.2f}, up to {c['target_shares']} shares)")
+            resize_position(portfolio_state, c["ticker"], c["target_shares"], c["price"], fee=fee)
             trade_log_entries.append({
                 "date": as_of_date, "ticker": c["ticker"], "action": "add",
                 "shares": c["shares"], "price": c["price"],
@@ -601,8 +693,12 @@ def run(scenario, force_refresh_fundamentals=False):
         vault_lines.append("\n## Sizing")
         if sizing_diagnostics.get("note"):
             vault_lines.append(f"- {sizing_diagnostics['note']}")
-        if sizing_diagnostics.get("fallback_used"):
+        if sizing_diagnostics.get("used_static_fallback_covariance"):
             vault_lines.append("- Regime-aware covariance unavailable -- used plain static covariance fallback.")
+        if rebalance_event:
+            vault_lines.append(f"- Rebalance event this cycle: {', '.join(triggers)} -- existing positions resized.")
+        else:
+            vault_lines.append("- No rebalance trigger this cycle -- existing positions left at current size.")
 
         vault_lines.append("\n## Reflection")
         if reflection_result is None:

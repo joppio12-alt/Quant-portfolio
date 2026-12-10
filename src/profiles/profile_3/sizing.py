@@ -69,10 +69,27 @@ Fallback behavior: if the factor fetch fails with no cache, the HMM
 fails to fit/converge, or anything else in the regime pipeline raises,
 this falls back to a plain static covariance over the held universe's
 own return history -- sizing should never hard-fail just because the
-regime layer couldn't run.
+regime layer couldn't run. Extended 2026-12-10: blend_regime_covariance
+now also treats a numerically degenerate (non-finite) blended result as
+equivalent to "regime pipeline unusable" and falls back the same way --
+previously only a hard exception or too-few-usable-states triggered the
+fallback, so a NaN/Inf blended covariance (traced to a degenerate HMM
+state collapsing during EM -- see gaussian_hmm.py's own fix) could slip
+through as a non-None-but-garbage DataFrame and crash hrp_weights()
+downstream instead of being caught here. hrp_weights() itself also now
+has an independent defensive guard against a non-finite correlation
+matrix (e.g. from a held ticker with literally zero return variance
+over the lookback window), unrelated to the regime pipeline entirely.
+Further extended, same day: the static fallback itself (returns_df.cov())
+can also produce NaN entries when too few overlapping observations are
+available for some ticker in a given cycle -- caught and repaired by the
+new _sanitize_covariance(), which also closes a real gap in the
+hrp_weights() correlation guard (it only protected the clustering
+distances, not the raw covariance _cluster_variance divides by directly).
 """
 
 import json
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -84,7 +101,7 @@ from scipy.special import logsumexp
 
 from profiles.profile_3.factors import TRADING_DAYS_PER_YEAR
 from profiles.profile_3.factor_data import fetch_fama_french_factors
-from profiles.profile_3.gaussian_hmm import fit_gaussian_hmm
+from profiles.profile_3.gaussian_hmm import fit_gaussian_hmm, safe_log
 
 
 # ---------------------------------------------------------------------
@@ -140,8 +157,8 @@ def compute_filtered_probabilities(model, observations):
     """
     n_states = model.n_components
     n_obs = len(observations)
-    log_startprob = np.log(model.startprob_)
-    log_transmat = np.log(model.transmat_)
+    log_startprob = safe_log(model.startprob_)
+    log_transmat = safe_log(model.transmat_)
 
     log_emission = np.zeros((n_obs, n_states))
     for s in range(n_states):
@@ -270,8 +287,13 @@ def build_regime_asset_covariances(betas, alphas, idio_variances, factor_means, 
 def blend_regime_covariance(covariances, means, state_probs):
     """Probability-weighted mixture covariance across regimes -- see
     module docstring for the formula. Returns None if fewer than 2
-    regimes are usable (signals the caller to fall back to a static
-    covariance instead).
+    regimes are usable, OR if the resulting blended covariance isn't
+    fully finite (see module docstring's 2026-12-10 note) -- either
+    case signals the caller to fall back to a static covariance instead.
+    A degenerate upstream HMM state (see gaussian_hmm.py's own guard)
+    is the known way the second case can happen, but this check is
+    deliberately generic (any non-finite result, whatever produced it)
+    rather than trying to special-case that one root cause.
     """
     usable_states = [s for s in covariances if covariances[s] is not None]
     if len(usable_states) < 2:
@@ -283,6 +305,9 @@ def blend_regime_covariance(covariances, means, state_probs):
     for s in usable_states:
         diff = means[s].values - mu_bar
         blended = blended + state_probs[s] * np.outer(diff, diff)
+
+    if not np.all(np.isfinite(blended)):
+        return None
 
     return pd.DataFrame(blended, index=tickers, columns=tickers)
 
@@ -421,6 +446,50 @@ def _recursive_bisection(cov, sorted_tickers):
     return weights
 
 
+def _sanitize_covariance(cov):
+    """Replaces any non-finite entry in a covariance matrix with a safe
+    value, so no downstream consumer can receive a NaN/Inf and silently
+    produce a NaN portfolio weight. This is the last line of defense
+    against ANY source of a non-finite covariance -- not just a
+    degenerate regime-HMM state (blend_regime_covariance's own
+    finiteness check already catches that one and falls back before
+    this ever runs on its output), but also the plain static fallback
+    itself: returns_df.cov() can produce NaN when too few overlapping
+    observations are available for one or more held tickers in a given
+    cycle (added 2026-12-10, after a backtest crash traced to exactly
+    this -- a ticker with only a handful of simulated trading days of
+    price history at that point in the replay collapsed its covariance
+    to NaN via a near-zero degrees-of-freedom slice, which then
+    produced a NaN HRP weight and crashed runner.py's compute_trims on
+    int(NaN)).
+
+    hrp_weights()'s own correlation-matrix guard (added in the same fix
+    round) only protects the clustering DISTANCES; it does not touch
+    the raw covariance that _cluster_variance divides by directly for
+    the actual risk-parity weighting, which is the gap this closes.
+
+    A non-finite off-diagonal entry is treated as "unknown co-movement"
+    and zeroed, same rationale as hrp_weights' own correlation guard. A
+    non-finite or non-positive diagonal (variance) entry is replaced
+    with the median of the other, well-behaved diagonal entries (a
+    reasonable "typical" variance for this universe), or a small
+    positive epsilon if every diagonal entry is unusable -- never 0,
+    since a zero-variance entry would make _cluster_variance treat that
+    ticker as risk-free and dominate every risk-parity split.
+    """
+    values = cov.values.astype(float)
+    diag = np.diag(values).copy()
+    finite_positive_diag = diag[np.isfinite(diag) & (diag > 0)]
+    fallback_var = float(np.median(finite_positive_diag)) if len(finite_positive_diag) > 0 else 1e-8
+
+    sanitized = np.where(np.isfinite(values), values, 0.0)
+    for i in range(len(diag)):
+        if not np.isfinite(diag[i]) or diag[i] <= 0:
+            sanitized[i, i] = fallback_var
+
+    return pd.DataFrame(sanitized, index=cov.index, columns=cov.columns)
+
+
 def hrp_weights(covariance_matrix):
     """Hierarchical Risk Parity weights via direct quasi-diagonalization
     + recursive bisection (Lopez de Prado, 2016), using only scipy's
@@ -428,6 +497,18 @@ def hrp_weights(covariance_matrix):
 
     Trivial cases (0 or 1 ticker) are handled directly since clustering
     needs at least 2 assets.
+
+    Defensive guard (2026-12-10): a ticker with (near-)zero return
+    variance over the lookback window -- a thinly-traded or stale-priced
+    name -- divides std-by-std into an undefined correlation (NaN/Inf),
+    independent of anything the regime pipeline does. Rather than
+    crashing linkage() on a non-finite distance matrix, such entries are
+    treated as uncorrelated (0) with everything, a conservative
+    assumption consistent with "we don't actually know how this one
+    co-moves with the rest" rather than guessing. Callers (size_portfolio)
+    are also expected to pass an already-_sanitize_covariance()'d matrix,
+    so this guard is now a second, redundant line of defense for the
+    distance computation specifically, rather than the only one.
     """
     if covariance_matrix is None or len(covariance_matrix) == 0:
         return {}
@@ -436,8 +517,11 @@ def hrp_weights(covariance_matrix):
 
     cov = covariance_matrix
     std = np.sqrt(np.diag(cov.values))
-    corr = cov.values / np.outer(std, std)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        corr = cov.values / np.outer(std, std)
+    corr = np.where(np.isfinite(corr), corr, 0.0)
     np.fill_diagonal(corr, 1.0)
+    corr = np.clip(corr, -1.0, 1.0)
     corr = pd.DataFrame(corr, index=cov.index, columns=cov.columns)
 
     distance = _correlation_distance(corr)
@@ -613,7 +697,22 @@ def size_portfolio(combined_membership, price_data, regime_state=None, as_of_dat
         fit_error = str(e)
 
     used_static_fallback = blended_cov is None
-    final_cov = blended_cov if blended_cov is not None else returns_df.cov()
+    if blended_cov is not None:
+        final_cov = blended_cov
+    else:
+        # A handful of overlapping return observations for some ticker
+        # (e.g. one added only a few simulated days ago in a backtest)
+        # makes pandas' own .cov() emit "Degrees of freedom <= 0" /
+        # "divide by zero" RuntimeWarnings while it produces a NaN
+        # entry -- that NaN is caught and repaired by
+        # _sanitize_covariance right below, so these warnings are
+        # expected noise in that situation, not a sign anything here is
+        # broken; silenced so they don't drown out a genuine warning.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            final_cov = returns_df.cov()
+
+    final_cov = _sanitize_covariance(final_cov)
 
     raw_weights = hrp_weights(final_cov)
     weights = cap_weights(raw_weights, max_weight=max_position_weight)
