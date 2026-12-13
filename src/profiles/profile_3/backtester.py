@@ -62,6 +62,46 @@ runner.py: both are already intrinsically tied to sleeve membership
 changes, which only ever occur on a cycle that's already a rebalance
 event by this same definition.
 
+Selection-vs-sizing isolation (added 2026-12-11): replay_profile3's
+sizing_mode parameter picks between two ways of turning the sleeves'
+combined membership into weights. "hrp" (the default, and everything
+described above) is the actual live mechanism. "equal_weight" is a
+naive control used ONLY to answer a diagnostic question -- after the
+2026-12-10 rebalance-event-gating fix brought CAGR from -10.62% to
+-0.75% (still well behind the +12.64%/+17.77% benchmarks, though with
+a much shallower drawdown), the open question was whether that gap is
+the four sleeves not finding good stocks in this window, or the
+regime-aware HRP sizing/5% cap diluting stocks they DID find. In
+equal_weight mode: no regime model is fit at all, weights are a flat
+1/N split across whatever the sleeves currently have combined, a
+newly-selected ticker is bought at that split and then NEVER trimmed
+or topped up for any reason (not even on a later rebalance event) --
+it is only ever sold in full when some sleeve drops it. This isolates
+pure stock-selection performance: same sleeves, same membership
+timeline, same transaction-cost model, the only difference is zero
+risk-managed sizing on top. run_selection_vs_sizing_comparison() runs
+both modes against the same loaded data and reports them side by side.
+
+HRP sizing decomposition (added 2026-12-11): once the first comparison
+confirmed selection was good (equal_weight top-K: +19.82% CAGR, beating
+both benchmarks) and HRP sizing was the drag (+0.19% CAGR on the exact
+same picks), the next question is WHICH part of HRP sizing is costing
+the ~19.6pp gap -- the hard 5% position cap, or the continuous
+risk-parity trimming of winners back toward target, or both. Two more
+sizing_mode values isolate each one on its own, holding everything
+else (including the other mechanism) at its live setting:
+"hrp_no_cap" -- full regime-aware HRP weighting, trims and top-ups
+exactly as live, but max_position_weight=1.0 so cap_weights() never
+actually clips anything. "hrp_no_trim" -- full regime-aware HRP
+weighting AND the 5% cap exactly as live, but a continuing position is
+never trimmed down to a lower target (only new entries and top-ups
+still happen on a rebalance event) -- i.e. risk-parity still decides
+how much NEW capital goes where, it just never sells down a winner
+that's already running. run_selection_vs_sizing_comparison() now runs
+all four modes ("hrp", "hrp_no_cap", "hrp_no_trim", "equal_weight") by
+default and the interpretation print-out attributes the CAGR gap
+between each ablation and the live "hrp" run to that one mechanism.
+
 Known emergent behavior, not something special-cased here:
 combine_sleeves() just sums whatever each sleeve currently holds, and a
 sleeve whose factor scores are all-NaN (no qualifying point-in-time
@@ -96,6 +136,36 @@ from profiles.profile_3.runner import (
 )
 
 WARMUP_BUFFER_DAYS = 400  # same convention as core.backtester.WARMUP_BUFFER_DAYS
+
+
+def _equal_weights(combined_membership: dict, top_n: int = None) -> dict:
+    """1/K split across the top-K tickers in combined_membership, ranked
+    by combine_sleeves()'s own naive within-sleeve weight (the one piece
+    of cross-sleeve conviction ranking available pre-sizing). K defaults
+    to round(1 / MAX_POSITION_WEIGHT) -- i.e. the same ~20-name effective
+    concentration that HRP's cap_weights() backstop produces on the
+    "hrp" side. This match matters: a flat-EUR transaction fee makes a
+    trade's economic viability a function of position size, not just
+    stock-picking quality (see _passes_cost_filter / MIN_TRADE_VALUE /
+    MAX_FEE_RATIO in runner.py). Spreading 25,000 EUR 1/N across the
+    FULL combined membership (often 100+ names across four sleeves and
+    two tracks) pushes most individual trade values below that
+    threshold, so _passes_cost_filter silently rejects nearly every
+    candidate all backtest long -- that produced the 2026-12-11 result
+    of 0 entries/0 exits/flat 25,000.00 for the entire 3.8-year window,
+    which was NOT "no selection edge", it was "never traded at all".
+    Restricting equal_weight to the same position COUNT HRP actually
+    funds keeps trade sizes comparable, so the comparison isolates
+    selection quality rather than conflating it with cost-filter
+    starvation."""
+    if top_n is None:
+        top_n = max(1, round(1.0 / MAX_POSITION_WEIGHT))
+    ranked = sorted(combined_membership.items(), key=lambda kv: kv[1], reverse=True)
+    top_tickers = [t for t, _ in ranked[:top_n]]
+    if not top_tickers:
+        return {}
+    w = 1.0 / len(top_tickers)
+    return {t: w for t in top_tickers}
 
 
 # ---------------------------------------------------------------------
@@ -170,7 +240,11 @@ def replay_profile3(data: dict, start_date: datetime.date, end_date: datetime.da
                      initial_cash: float = 25000.0, step: str = "daily",
                      max_position_weight: float = MAX_POSITION_WEIGHT,
                      cash_reserve_pct: float = CASH_RESERVE_PCT,
+                     sizing_mode: str = "hrp",
                      verbose: bool = False) -> dict:
+    valid_sizing_modes = ("hrp", "hrp_no_cap", "hrp_no_trim", "equal_weight")
+    if sizing_mode not in valid_sizing_modes:
+        raise ValueError(f"Unknown sizing_mode: {sizing_mode!r} (expected one of {valid_sizing_modes})")
     full_price_data = data["price_data"]
     full_market_returns = data["market_returns"]
     sectors = data["sectors"]
@@ -209,19 +283,37 @@ def replay_profile3(data: dict, start_date: datetime.date, end_date: datetime.da
                                   "num_positions": len(portfolio_state["positions"])})
             continue
 
-        weights, regime_state, sizing_diagnostics = size_portfolio(
-            combined, price_data, regime_state=regime_state, as_of_date=as_of_date,
-            max_position_weight=max_position_weight,
-        )
-        weights = pd.Series(weights, dtype=float)
+        if sizing_mode in ("hrp", "hrp_no_cap", "hrp_no_trim"):
+            # hrp_no_cap isolates the 5%-cap backstop's own effect: full
+            # regime-aware HRP weighting, continuous trim/top-up exactly
+            # as live, but cap_weights() never has anything to clip
+            # (max_position_weight=1.0 -- see module docstring's
+            # "HRP sizing decomposition").
+            effective_cap = 1.0 if sizing_mode == "hrp_no_cap" else max_position_weight
+            weights, regime_state, sizing_diagnostics = size_portfolio(
+                combined, price_data, regime_state=regime_state, as_of_date=as_of_date,
+                max_position_weight=effective_cap,
+            )
+            weights = pd.Series(weights, dtype=float)
 
-        # ---- Rebalance-event gating for trims/top-ups (added 2026-12-10) ----
-        # See module docstring. Entries/exits are untouched -- both only
-        # ever arise on a cycle where some sleeve's own clock just fired
-        # anyway, which already makes that cycle a rebalance event.
-        sleeve_rebalanced_this_cycle = any(diag["rebalanced"] for diag in sleeve_diagnostics.values())
-        regime_changed_this_cycle = bool(sizing_diagnostics.get("regime_changed_confirmed", False))
-        rebalance_event = sleeve_rebalanced_this_cycle or regime_changed_this_cycle
+            # ---- Rebalance-event gating for trims/top-ups (added 2026-12-10) ----
+            # See module docstring. Entries/exits are untouched -- both only
+            # ever arise on a cycle where some sleeve's own clock just fired
+            # anyway, which already makes that cycle a rebalance event.
+            sleeve_rebalanced_this_cycle = any(diag["rebalanced"] for diag in sleeve_diagnostics.values())
+            regime_changed_this_cycle = bool(sizing_diagnostics.get("regime_changed_confirmed", False))
+            rebalance_event = sleeve_rebalanced_this_cycle or regime_changed_this_cycle
+            # hrp_no_trim isolates continuous trimming's own effect: full
+            # regime-aware HRP weighting AND the 5% cap exactly as live,
+            # but a winner is never sold down to its new (lower) target --
+            # only new entries and top-ups still happen on a rebalance
+            # event, same priority/cash-reserve logic as live.
+            trims_allowed = (sizing_mode != "hrp_no_trim") and rebalance_event
+            topups_allowed = rebalance_event
+        else:  # equal_weight -- see module docstring's "Selection-vs-sizing isolation"
+            weights = pd.Series(_equal_weights(combined), dtype=float)
+            trims_allowed = False
+            topups_allowed = False
 
         portfolio_value = portfolio_state["cash"] + current_value(portfolio_state, price_data)
         positions_by_ticker = {p["ticker"]: p for p in portfolio_state["positions"]}
@@ -229,14 +321,14 @@ def replay_profile3(data: dict, start_date: datetime.date, end_date: datetime.da
         held = held_tickers(portfolio_state)
 
         exits, _ = compute_exits(held, target_tickers, positions_by_ticker, price_data)
-        if rebalance_event:
+        if trims_allowed:
             trims, _ = compute_trims(held, target_tickers, weights, price_data, positions_by_ticker, portfolio_value)
         else:
             trims = []
         new_candidates, _ = compute_new_buy_candidates(
             target_tickers, held, weights, sectors, price_data, portfolio_value,
         )
-        if rebalance_event:
+        if topups_allowed:
             topup_candidates, _ = compute_topup_candidates(
                 held, target_tickers, weights, price_data, positions_by_ticker, portfolio_value,
             )
@@ -293,6 +385,7 @@ def replay_profile3(data: dict, start_date: datetime.date, end_date: datetime.da
         "end_date": end_date,
         "initial_cash": initial_cash,
         "step": step,
+        "sizing_mode": sizing_mode,
     }
 
 
@@ -378,9 +471,9 @@ def summarize_profile3(result: dict) -> dict:
     return {"strategy": strategy, "benchmarks": benchmarks}
 
 
-def print_report_profile3(summary: dict) -> None:
+def print_report_profile3(summary: dict, label: str = "Profile 3 Strategy") -> None:
     s = summary["strategy"]
-    print("\n=== Profile 3 Strategy ===")
+    print(f"\n=== {label} ===")
     print(f"  CAGR: {s['cagr']*100:.2f}%  |  Max drawdown: {s['max_drawdown']*100:.2f}%  |  Sharpe: {s['sharpe']:.2f}")
     print(f"  Final value: {s['final_value']:.2f}")
     print(f"  Entries: {s['num_entries']}  |  Exits: {s['num_exits']}  |  "
@@ -393,6 +486,98 @@ def print_report_profile3(summary: dict) -> None:
         print(f"  Final value: {b['final_value']:.2f}")
 
 
+# ---------------------------------------------------------------------
+# Selection-vs-sizing comparison (added 2026-12-11) -- see module
+# docstring's "Selection-vs-sizing isolation" for the question this
+# answers. Loads the (expensive) price/fundamentals data once and runs
+# both sizing_mode variants against it, since they only differ in how
+# weights are computed from the same sleeve membership timeline.
+# ---------------------------------------------------------------------
+
+SIZING_MODE_LABELS = {
+    "hrp": "Profile 3 -- HRP sizing, capped, continuously trimmed (live mechanism)",
+    "hrp_no_cap": "Profile 3 -- HRP sizing, UNCAPPED, continuously trimmed (isolates the 5% cap)",
+    "hrp_no_trim": "Profile 3 -- HRP sizing, capped, NEVER trims winners (isolates continuous trimming)",
+    "equal_weight": "Profile 3 -- equal-weight top-K, never resized (selection-only control)",
+}
+
+
+def run_selection_vs_sizing_comparison(start_date: datetime.date, end_date: datetime.date,
+                                        data: dict = None, modes: tuple = None, **kwargs) -> dict:
+    """Runs replay_profile3 once per sizing_mode in `modes` (default: all
+    four -- see module docstring's "HRP sizing decomposition" and
+    "Selection-vs-sizing isolation") against the same loaded data and
+    returns a summary per mode. Pass an already-loaded `data` dict (from
+    load_profile3_backtest_data) to avoid reloading; otherwise it's
+    loaded once here. kwargs are passed through to every replay_profile3
+    call (step, initial_cash, etc. -- not sizing_mode, which this
+    function controls)."""
+    if modes is None:
+        modes = ("hrp", "hrp_no_cap", "hrp_no_trim", "equal_weight")
+    if data is None:
+        backfill_days = (datetime.date.today() - start_date).days + WARMUP_BUFFER_DAYS
+        data = load_profile3_backtest_data(datetime.date.today(), backfill_days)
+
+    kwargs.pop("sizing_mode", None)
+
+    summaries = {}
+    for mode in modes:
+        print(f"\n--- Running sizing_mode={mode!r} ---")
+        result = replay_profile3(data, start_date, end_date, sizing_mode=mode, **kwargs)
+        summaries[mode] = summarize_profile3(result)
+
+    return summaries
+
+
+def print_selection_vs_sizing_comparison(comparison: dict) -> None:
+    for mode, summary in comparison.items():
+        print_report_profile3(summary, label=SIZING_MODE_LABELS.get(mode, f"Profile 3 -- sizing_mode={mode}"))
+
+    print("\n=== Interpretation ===")
+    cagrs = {mode: s["strategy"]["cagr"] for mode, s in comparison.items()}
+    entries = {mode: s["strategy"]["num_entries"] for mode, s in comparison.items()}
+
+    for mode, n in entries.items():
+        if n == 0:
+            print(f"  sizing_mode={mode!r} made ZERO entries -- its comparison is void, not a result "
+                  "(every candidate trade was rejected by the transaction-cost filter before any "
+                  "sizing/selection difference could show up). Do not read its 0.00% as a real number.")
+
+    if "hrp" in cagrs and "equal_weight" in cagrs and entries.get("equal_weight", 0) > 0:
+        print(f"  HRP (live) CAGR: {cagrs['hrp']*100:.2f}%  |  Equal-weight selection-only CAGR: "
+              f"{cagrs['equal_weight']*100:.2f}%")
+        if cagrs["equal_weight"] > cagrs["hrp"]:
+            print("  Equal-weight beats HRP sizing -- the sleeves are finding selections with real edge; "
+                  "the sizing layer is what's diluting it.")
+
+    if "hrp_no_cap" in cagrs and entries.get("hrp_no_cap", 0) > 0:
+        cap_effect = cagrs["hrp_no_cap"] - cagrs.get("hrp", 0.0)
+        print(f"  Removing the 5% cap alone (hrp vs hrp_no_cap): {cap_effect*100:+.2f}pp CAGR. "
+              + ("The cap is costing real return -- winners are being capped before they can compound."
+                 if cap_effect > 0.01 else
+                 "The cap isn't the main story -- removing it barely moves CAGR."))
+
+    if "hrp_no_trim" in cagrs and entries.get("hrp_no_trim", 0) > 0:
+        trim_effect = cagrs["hrp_no_trim"] - cagrs.get("hrp", 0.0)
+        print(f"  Never trimming winners alone (hrp vs hrp_no_trim): {trim_effect*100:+.2f}pp CAGR. "
+              + ("Continuous risk-parity trimming is the dominant drag -- it's selling winners before "
+                 "they can compound, which directly fights the momentum sleeves' edge."
+                 if trim_effect > 0.01 else
+                 "Trimming isn't the main story -- removing it barely moves CAGR."))
+
+    if all(m in cagrs and entries.get(m, 0) > 0 for m in ("hrp", "hrp_no_cap", "hrp_no_trim", "equal_weight")):
+        cap_effect = cagrs["hrp_no_cap"] - cagrs["hrp"]
+        trim_effect = cagrs["hrp_no_trim"] - cagrs["hrp"]
+        if cap_effect > trim_effect:
+            print("  Net: the 5% position cap is the bigger single contributor to the gap vs. continuous "
+                  "trimming -- worth revisiting the cap (or making it regime/conviction-dependent) before "
+                  "touching the trim-trigger logic.")
+        else:
+            print("  Net: continuous risk-parity trimming is the bigger single contributor to the gap vs. "
+                  "the 5% cap -- worth revisiting how aggressively (or how often) a winning position gets "
+                  "resized down before touching the cap itself.")
+
+
 if __name__ == "__main__":
     end = datetime.date.today()
     # ~4 years back, leaving a margin so most of the window has all four
@@ -402,6 +587,5 @@ if __name__ == "__main__":
     backfill_days = (end - start).days + WARMUP_BUFFER_DAYS
 
     data = load_profile3_backtest_data(end, backfill_days)
-    result = replay_profile3(data, start, end, step="daily", verbose=True)
-    summary = summarize_profile3(result)
-    print_report_profile3(summary)
+    comparison = run_selection_vs_sizing_comparison(start, end, data=data, step="daily", verbose=True)
+    print_selection_vs_sizing_comparison(comparison)

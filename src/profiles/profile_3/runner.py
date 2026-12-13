@@ -78,6 +78,15 @@ fired), so they only ever occur on a day that's already a rebalance
 event by this same definition; the gating only ever suppresses
 resizing of a continuing position on an otherwise-quiet day.
 
+Rebalance drift band for trims/top-ups (added 2026-12-11): see
+REBALANCE_BAND_PCT's own docstring for the full rationale and the backtest
+evidence behind it. In short: even on a rebalance-event cycle (above),
+compute_trims/compute_topup_candidates now only actually resize a
+position once its current weight has drifted from the fresh HRP target
+by more than 25% (relative) -- a position within that band is left at
+its current size. This is a second, per-ticker gate layered on top of
+the per-cycle rebalance-event gate, not a replacement for it.
+
 Three trade categories come out of that diff, using core/portfolio.py's
 add_position/remove_position (whole position) and add_to_position/
 trim_position/resize_position (partial resize of an existing position):
@@ -166,6 +175,29 @@ PRICE_LOOKBACK_DAYS = 760
 BENCHMARK_LOOKBACK_DAYS_P3 = 760
 
 CASH_RESERVE_PCT = 0.05
+
+# Rebalance drift band (added 2026-12-11): per claude/profile-3-quant-research.md
+# ("Reconciling differing rebalance cadences"), citing Flint & Vermaak -- a
+# high-turnover factor like momentum benefits more from deviation-triggered
+# rebalancing (only rebalance once drift from target exceeds a threshold)
+# than from moving every position to its freshly recomputed target on every
+# rebalance event. The 2026-12-10 backtest's selection-vs-sizing decomposition
+# confirmed this empirically: continuously trimming every position back to its
+# new HRP target the instant any sleeve rebalanced or the regime-persistence
+# gate fired was, on its own, responsible for +8.75pp of CAGR lost relative to
+# an identical-picks control that never resized at all (0.19% -> 8.94% when
+# trimming alone was disabled) -- removing the 5% position cap instead barely
+# moved the result (-0.88pp), so the cap was never the problem. 25% is the
+# relative-drift half of the long-standing "5/25" institutional rebalancing
+# rule (the 5-percentage-point absolute half doesn't translate sensibly to
+# Profile 3's much smaller ~5%-cap position sizes, so only the relative
+# component is used here) -- a standard, pre-existing convention, not a value
+# swept against this backtest. This does not replace the rebalance-event
+# gating above (that decides whether a cycle considers resizing at all); the
+# band decides, name by name within such a cycle, whether a position's drift
+# from its fresh target is large enough to be worth trading rather than noise
+# from a daily covariance re-fit.
+REBALANCE_BAND_PCT = 0.25
 
 FUNDAMENTALS_CACHE_FILE = Path("../data/profile_3_cache/fundamentals_cache.pkl")
 FUNDAMENTALS_CACHE_MAX_STALENESS_DAYS = 7
@@ -366,19 +398,24 @@ def compute_new_buy_candidates(target_tickers, held, weights, sectors, price_dat
 
 def compute_trims(held, target_tickers, weights, price_data, positions_by_ticker, portfolio_value):
     """Held tickers still in the target membership whose target weight now
-    implies FEWER shares than currently held -- trimmed down immediately
-    and unconditionally (freeing cash is never gated), UNLESS the trim
-    itself is too small to clear the transaction-cost filter, in which
-    case the position is left at its current size for this cycle. Returns
-    (trims, skipped); each trim carries the ticker's new target_shares for
-    resize_position to apply. `skipped` entries are full descriptive
-    strings (no-price-data or cost-filtered), not bare tickers.
+    implies FEWER shares than currently held -- trimmed down to the new
+    target, UNLESS either (a) the position's current weight hasn't
+    drifted from that target by more than REBALANCE_BAND_PCT (see that
+    constant's docstring -- a small drift this cycle is treated as
+    covariance-refit noise, not a real signal to sell a winner down), or
+    (b) the trim is too small to clear the transaction-cost filter. In
+    either case the position is left at its current size for this cycle.
+    Returns (trims, skipped); each trim carries the ticker's new
+    target_shares for resize_position to apply. `skipped` entries are
+    full descriptive strings (no-price-data, within-band, or
+    cost-filtered), not bare tickers.
 
     Caller (run()) only invokes this at all on a rebalance-event cycle --
     see this module's docstring, "Rebalance-event gating for
-    trims/top-ups" -- so this function itself is unchanged and unaware
-    of that gating; it just computes whatever a fresh weights vector
-    implies, same as before.
+    trims/top-ups" -- that gate decides whether a CYCLE considers
+    resizing at all; this function's own drift band is a second,
+    per-ticker gate on top of that, deciding whether a given position's
+    drift within such a cycle is actually worth trading.
     """
     trims = []
     skipped = []
@@ -389,8 +426,15 @@ def compute_trims(held, target_tickers, weights, price_data, positions_by_ticker
             continue
         weight = float(weights[ticker])
         current_shares = positions_by_ticker[ticker]["shares"]
+        current_value_held = current_shares * price
+        current_weight = (current_value_held / portfolio_value) if portfolio_value > 0 else 0.0
         target_shares = int((weight * portfolio_value) // price)
         if target_shares < current_shares:
+            drift_ratio = ((current_weight - weight) / weight) if weight > 0 else float("inf")
+            if drift_ratio < REBALANCE_BAND_PCT:
+                skipped.append(f"{ticker} (drift {drift_ratio*100:.1f}% within the "
+                                f"{REBALANCE_BAND_PCT*100:.0f}% no-trade band -- left at current size)")
+                continue
             shares_sold = current_shares - target_shares
             proceeds = round(shares_sold * price, 2)
             if not _passes_cost_filter(ticker, proceeds):
@@ -411,13 +455,18 @@ def compute_topup_candidates(held, target_tickers, weights, price_data, position
     """Held tickers still in the target membership whose target weight now
     implies MORE shares than currently held -- candidates to add to,
     competing for cash on the same priority footing as brand-new entries.
+    A position whose current weight hasn't drifted below target by more
+    than REBALANCE_BAND_PCT is left alone this cycle (same no-trade-band
+    reasoning as compute_trims -- see that constant's docstring), as is
+    one whose top-up is too small to clear the transaction-cost filter.
     Returns (candidates, skipped), sorted highest target weight first.
 
     Caller (run()) only invokes this at all on a rebalance-event cycle --
     see this module's docstring, "Rebalance-event gating for
-    trims/top-ups" -- so this function itself is unchanged and unaware
-    of that gating; it just computes whatever a fresh weights vector
-    implies, same as before.
+    trims/top-ups" -- that gate decides whether a CYCLE considers
+    resizing at all; this function's own drift band is a second,
+    per-ticker gate on top of that, deciding whether a given position's
+    drift within such a cycle is actually worth trading.
     """
     candidates = []
     skipped = []
@@ -427,9 +476,16 @@ def compute_topup_candidates(held, target_tickers, weights, price_data, position
             continue
         weight = float(weights[ticker])
         current_shares = positions_by_ticker[ticker]["shares"]
+        current_value_held = current_shares * price
+        current_weight = (current_value_held / portfolio_value) if portfolio_value > 0 else 0.0
         target_shares = int((weight * portfolio_value) // price)
         shares_to_add = target_shares - current_shares
         if shares_to_add >= 1:
+            drift_ratio = ((weight - current_weight) / weight) if weight > 0 else float("inf")
+            if drift_ratio < REBALANCE_BAND_PCT:
+                skipped.append(f"{ticker} (drift {drift_ratio*100:.1f}% within the "
+                                f"{REBALANCE_BAND_PCT*100:.0f}% no-trade band -- left at current size)")
+                continue
             cost = shares_to_add * price
             if not _passes_cost_filter(ticker, cost):
                 skipped.append(f"{ticker} (top-up value {cost:.2f} too small relative to est. fee "
