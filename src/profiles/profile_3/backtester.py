@@ -102,6 +102,22 @@ all four modes ("hrp", "hrp_no_cap", "hrp_no_trim", "equal_weight") by
 default and the interpretation print-out attributes the CAGR gap
 between each ablation and the live "hrp" run to that one mechanism.
 
+Top-up isolation (added 2026-12-14): after the drift-band fix (above)
+only partially recovered the gap to hrp_no_trim, trimming was switched
+off entirely in the live code (profiles/profile_3/runner.py's
+ENABLE_TRIMMING=False) rather than guessing at another band size -- see
+that module's docstring, "Trimming disabled pending a sizing redesign".
+With trims gone from the live mechanism, the natural next question is
+whether top-ups (which still resize a held position upward on a
+rebalance event, using the same potentially-unstable HRP weight vector)
+carry the same problem. sizing_mode="hrp_entry_only" tests this: HRP
+still decides a NEW position's size at entry, but no held position is
+ever resized afterward, trim or top-up -- only new entries and full
+exits occur. Comparing "hrp_no_trim" (top-ups still on) against
+"hrp_entry_only" (top-ups off too) isolates top-ups' own contribution,
+the same way "hrp_no_trim" isolated trims' contribution against live
+"hrp".
+
 Known emergent behavior, not something special-cased here:
 combine_sleeves() just sums whatever each sleeve currently holds, and a
 sleeve whose factor scores are all-NaN (no qualifying point-in-time
@@ -242,7 +258,7 @@ def replay_profile3(data: dict, start_date: datetime.date, end_date: datetime.da
                      cash_reserve_pct: float = CASH_RESERVE_PCT,
                      sizing_mode: str = "hrp",
                      verbose: bool = False) -> dict:
-    valid_sizing_modes = ("hrp", "hrp_no_cap", "hrp_no_trim", "equal_weight")
+    valid_sizing_modes = ("hrp", "hrp_no_cap", "hrp_no_trim", "hrp_entry_only", "equal_weight")
     if sizing_mode not in valid_sizing_modes:
         raise ValueError(f"Unknown sizing_mode: {sizing_mode!r} (expected one of {valid_sizing_modes})")
     full_price_data = data["price_data"]
@@ -283,7 +299,7 @@ def replay_profile3(data: dict, start_date: datetime.date, end_date: datetime.da
                                   "num_positions": len(portfolio_state["positions"])})
             continue
 
-        if sizing_mode in ("hrp", "hrp_no_cap", "hrp_no_trim"):
+        if sizing_mode in ("hrp", "hrp_no_cap", "hrp_no_trim", "hrp_entry_only"):
             # hrp_no_cap isolates the 5%-cap backstop's own effect: full
             # regime-aware HRP weighting, continuous trim/top-up exactly
             # as live, but cap_weights() never has anything to clip
@@ -308,8 +324,16 @@ def replay_profile3(data: dict, start_date: datetime.date, end_date: datetime.da
             # but a winner is never sold down to its new (lower) target --
             # only new entries and top-ups still happen on a rebalance
             # event, same priority/cash-reserve logic as live.
-            trims_allowed = (sizing_mode != "hrp_no_trim") and rebalance_event
-            topups_allowed = rebalance_event
+            # hrp_entry_only (added 2026-12-14) goes one step further: HRP
+            # still decides a new position's INITIAL size at entry, but a
+            # held position is never resized at all afterward -- neither
+            # trimmed down nor topped up. This isolates whether top-ups
+            # carry the same day-to-day weight instability trims did (see
+            # module docstring's "Top-up isolation"), separate from the
+            # already-confirmed "trimming disabled" live decision
+            # (profiles/profile_3/runner.py's ENABLE_TRIMMING=False).
+            trims_allowed = (sizing_mode not in ("hrp_no_trim", "hrp_entry_only")) and rebalance_event
+            topups_allowed = (sizing_mode != "hrp_entry_only") and rebalance_event
         else:  # equal_weight -- see module docstring's "Selection-vs-sizing isolation"
             weights = pd.Series(_equal_weights(combined), dtype=float)
             trims_allowed = False
@@ -495,9 +519,10 @@ def print_report_profile3(summary: dict, label: str = "Profile 3 Strategy") -> N
 # ---------------------------------------------------------------------
 
 SIZING_MODE_LABELS = {
-    "hrp": "Profile 3 -- HRP sizing, capped, continuously trimmed (live mechanism)",
+    "hrp": "Profile 3 -- HRP sizing, capped, continuously trimmed (old live mechanism, pre-2026-12-14)",
     "hrp_no_cap": "Profile 3 -- HRP sizing, UNCAPPED, continuously trimmed (isolates the 5% cap)",
     "hrp_no_trim": "Profile 3 -- HRP sizing, capped, NEVER trims winners (isolates continuous trimming)",
+    "hrp_entry_only": "Profile 3 -- HRP sizes entries only, never trims or tops up (isolates top-ups; current live mechanism as of 2026-12-14)",
     "equal_weight": "Profile 3 -- equal-weight top-K, never resized (selection-only control)",
 }
 
@@ -578,7 +603,33 @@ def print_selection_vs_sizing_comparison(comparison: dict) -> None:
                   "resized down before touching the cap itself.")
 
 
+def _parse_args():
+    import argparse
+    parser = argparse.ArgumentParser(
+        description="Profile 3 backtest -- selection-vs-sizing decomposition. "
+                     "Each sizing_mode is a full backtest over the window (the expensive part); "
+                     "running all of them back to back can take hours, so pass --modes to run only "
+                     "the one(s) you need, and --step weekly for a much cheaper (if less exhaustive) "
+                     "pass -- see module docstring for why daily is the default/live cadence."
+    )
+    parser.add_argument(
+        "--modes", nargs="+",
+        choices=("hrp", "hrp_no_cap", "hrp_no_trim", "hrp_entry_only", "equal_weight"),
+        default=None,
+        help="Which sizing_mode(s) to run. Space-separated, e.g. '--modes hrp_entry_only'. "
+             "Omit to run the default four (hrp/hrp_no_cap/hrp_no_trim/equal_weight -- slow).",
+    )
+    parser.add_argument(
+        "--step", choices=("daily", "weekly"), default="daily",
+        help="Rebalance-date cadence for the backtest itself (not sleeve/sizing internals). "
+             "Default: daily, matching live cadence. weekly is much cheaper and useful for "
+             "quickly sanity-checking whether an effect is cadence-dependent.",
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
+    args = _parse_args()
     end = datetime.date.today()
     # ~4 years back, leaving a margin so most of the window has all four
     # sleeves active rather than phasing value/quality in gradually --
@@ -587,5 +638,8 @@ if __name__ == "__main__":
     backfill_days = (end - start).days + WARMUP_BUFFER_DAYS
 
     data = load_profile3_backtest_data(end, backfill_days)
-    comparison = run_selection_vs_sizing_comparison(start, end, data=data, step="daily", verbose=True)
+    modes = tuple(args.modes) if args.modes else None
+    comparison = run_selection_vs_sizing_comparison(
+        start, end, data=data, modes=modes, step=args.step, verbose=True,
+    )
     print_selection_vs_sizing_comparison(comparison)

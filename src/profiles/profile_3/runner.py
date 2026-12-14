@@ -1,20 +1,44 @@
 """
 profiles/profile_3/runner.py
 
-Daily entrypoint for Profile 3 (The Full In-Depth Quant), meant to be
-invoked every day from the same launcher as Profile 1 (core/run_daily.py
---profiles 1 3). Previously run by hand on a "weekly(-ish)" cadence with
-a staleness check gating anything more frequent -- changed 2026-12-10 to
-run its full cycle on every invocation instead, matching Profile 1's
-daily cadence. Each of the four sleeves still only actually rebalances
-on its own clock (see sleeves.py); what changed is that this module no
-longer skips the sizing/trade-diff/commit-prompt steps between those
-rebalances. Follows the same standalone-runner pattern as
-profiles/profile_2/runner.py -- Profile 3's flow (four factor sleeves ->
-regime-aware HRP sizing) doesn't fit daily_runner.py's generic
-position-based abstraction (add_entry_signal/check_exit/
-trading_days_held), built for Profile 1's single-ticker trend model, so
-it isn't registered in PROFILE_REGISTRY.
+Entrypoint for Profile 3 (The Full In-Depth Quant). Invoked daily by the
+same launcher as Profile 1 (core/run_daily.py --profiles 1 3), but as of
+2026-12-14 only actually executes a full cycle once every
+WEEKLY_CADENCE_DAYS -- see "Weekly cadence restored" below. Each of the
+four sleeves still only actually rebalances on its own clock (see
+sleeves.py); the outer runner cadence is a separate thing entirely, and
+has swung twice now: originally weekly(-ish) with a staleness check,
+switched to daily on 2026-12-10 (see below), switched back to weekly on
+2026-12-14 once the daily switch was shown to actively hurt performance.
+Follows the same standalone-runner pattern as profiles/profile_2/runner.py
+-- Profile 3's flow (four factor sleeves -> regime-aware HRP sizing)
+doesn't fit daily_runner.py's generic position-based abstraction
+(add_entry_signal/check_exit/trading_days_held), built for Profile 1's
+single-ticker trend model, so it isn't registered in PROFILE_REGISTRY.
+
+Weekly cadence restored (2026-12-14): the 2026-12-10 switch to daily
+cadence was made to match Profile 1's launcher rhythm, not because
+anything in this profile's own research (claude/profile-3-quant-research.md)
+called for daily resolution -- every sleeve's own rebalance clock operates
+on a monthly scale (momentum ~3mo, value ~3-4mo, quality ~4-5mo, low-vol
+~5-6mo), so refitting the regime/HRP sizing layer daily was always a
+mismatch with what the underlying signals actually need. The
+2026-12-14 cadence re-investigation (claude/development-backlog.md item 7,
+claude/session-recap-2026-12-14.md) confirmed this empirically: at an
+identical sizing_mode (hrp_no_trim) and cap, weekly-step backtests beat
+daily-step backtests by ~1.4-1.9pp of CAGR, consistently across two
+separate cap values, with no evidence of a compensating missed-opportunity
+cost (weekly actually had MORE entries/exits than daily over the same
+window, not fewer). Since the launcher (core/run_daily.py) still invokes
+every profile's runner daily for operational simplicity, this module now
+gates its own cycle: WEEKLY_CADENCE_DAYS (below) controls how many days
+must have passed since the last COMMITTED cycle (tracked per-scenario in
+a small JSON file, data/profile_3_cache/last_run_<scenario>.json, written
+only on commit -- a discarded/test run doesn't advance the clock, same
+discipline as every other piece of state here) before run() does anything
+beyond printing a skip message and returning. Pass --force on the command
+line to bypass the gate for a one-off manual run (testing, backfill,
+investigating something) without disturbing the schedule.
 
 Cycle, each run:
   1. Load the universe + current portfolio state, download enough price
@@ -78,6 +102,26 @@ fired), so they only ever occur on a day that's already a rebalance
 event by this same definition; the gating only ever suppresses
 resizing of a continuing position on an otherwise-quiet day.
 
+Trimming disabled pending a sizing redesign (added 2026-12-14): the
+2026-12-10/13 selection-vs-sizing decomposition (see
+claude/session-recap-2026-12-13.md) confirmed continuous risk-parity
+trimming was the dominant reason live performance trailed an
+identical-picks, never-resized control by ~19pp of CAGR -- and that the
+2026-12-11 drift-band fix below only recovered a small fraction of that
+gap, because the underlying HRP weight solution swings by MORE than the
+25% band on a regular basis, not as occasional noise. Rather than guess
+at another band size, trimming is switched off entirely for now
+(ENABLE_TRIMMING = False) while the real cause (HRP's global resolve
+reacting to any sleeve membership change, and/or daily HMM regime-refit
+instability) is still unresolved. This is a deliberate, temporary
+simplification, not a final design: a winner is only ever sold in full
+on exit (dropped from the target membership), never sold down while
+still held. Top-ups and new entries are UNCHANGED by this -- they still
+go through the rebalance-event gate and the drift band below. Tracked
+as a future improvement in claude/development-backlog.md; re-enable by
+flipping ENABLE_TRIMMING back to True once there's an actual fix for the
+weight instability, not just because this flag is inconvenient.
+
 Rebalance drift band for trims/top-ups (added 2026-12-11): see
 REBALANCE_BAND_PCT's own docstring for the full rationale and the backtest
 evidence behind it. In short: even on a rebalance-event cycle (above),
@@ -139,6 +183,7 @@ state/regime-state/log_daily_snapshot/the vault note.
 
 import argparse
 import datetime
+import json
 import pickle
 from pathlib import Path
 
@@ -176,6 +221,15 @@ BENCHMARK_LOOKBACK_DAYS_P3 = 760
 
 CASH_RESERVE_PCT = 0.05
 
+# Trimming disabled for now (added 2026-12-14): see this module's docstring,
+# "Trimming disabled pending a sizing redesign". ENABLE_TRIMMING = False means
+# compute_trims is never called at all, live -- a winner is only ever sold in
+# full on exit (dropped by the target membership), never sold down while still
+# held. Flip this back to True once the sizing layer's day-to-day weight
+# instability (see REBALANCE_BAND_PCT below, and claude/session-recap-2026-12-13.md)
+# has an actual fix, rather than re-enabling it blind.
+ENABLE_TRIMMING = False
+
 # Rebalance drift band (added 2026-12-11): per claude/profile-3-quant-research.md
 # ("Reconciling differing rebalance cadences"), citing Flint & Vermaak -- a
 # high-turnover factor like momentum benefits more from deviation-triggered
@@ -196,11 +250,51 @@ CASH_RESERVE_PCT = 0.05
 # gating above (that decides whether a cycle considers resizing at all); the
 # band decides, name by name within such a cycle, whether a position's drift
 # from its fresh target is large enough to be worth trading rather than noise
-# from a daily covariance re-fit.
+# from a daily covariance re-fit. Re-validated 2026-12-14 at the restored weekly
+# cadence/5% cap: band=0.25 vs. band=0.0 came back within noise of each other
+# (10.28% vs. 10.08% CAGR), so left unchanged.
 REBALANCE_BAND_PCT = 0.25
 
 FUNDAMENTALS_CACHE_FILE = Path("../data/profile_3_cache/fundamentals_cache.pkl")
 FUNDAMENTALS_CACHE_MAX_STALENESS_DAYS = 7
+
+# Weekly cadence gating (restored 2026-12-14 -- see module docstring,
+# "Weekly cadence restored"). The launcher still invokes this module's
+# run() every day; WEEKLY_CADENCE_DAYS controls how many days must have
+# passed since the last COMMITTED cycle (per scenario, since
+# profile3_fresh and profile3_holdings each run on their own clock) before
+# a cycle actually executes rather than printing a skip message and
+# returning immediately. --force bypasses this for a one-off manual run.
+WEEKLY_CADENCE_DAYS = 7
+LAST_RUN_DIR = Path("../data/profile_3_cache/")
+
+
+def _last_run_file(scenario):
+    return LAST_RUN_DIR / f"last_run_{scenario}.json"
+
+
+def _load_last_run_date(scenario):
+    """Returns the date.isoformat() of the last COMMITTED cycle for this
+    scenario, or None if it's never been committed (or the file is
+    missing/corrupt -- same fail-safe-by-running convention as the
+    fundamentals cache: an unreadable state file means "run the cycle",
+    never "silently skip forever")."""
+    path = _last_run_file(scenario)
+    if not path.exists():
+        return None
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return datetime.date.fromisoformat(data["last_run_date"])
+    except Exception:
+        return None
+
+
+def _save_last_run_date(scenario, as_of_date):
+    path = _last_run_file(scenario)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump({"last_run_date": as_of_date}, f)
 
 
 def parse_args():
@@ -210,6 +304,11 @@ def parse_args():
                               "Must not collide with other profiles' scenario names.")
     parser.add_argument("--force-refresh-fundamentals", action="store_true",
                          help="Ignore the fundamentals cache and refetch every ticker from yfinance.")
+    parser.add_argument("--force", action="store_true",
+                         help=f"Bypass the {WEEKLY_CADENCE_DAYS}-day weekly cadence gate and run this "
+                              "cycle regardless of when the last committed cycle was. Does not change "
+                              "the schedule -- the next cycle's gate still measures from whichever cycle "
+                              "actually gets committed, forced or not.")
     return parser.parse_args()
 
 # --- Transaction cost model ------------------------------------------------
@@ -526,9 +625,21 @@ def allocate_trades(candidates, portfolio_value, available_cash, cash_reserve_pc
     return to_execute, skipped
 
 
-def run(scenario, force_refresh_fundamentals=False):
+def run(scenario, force_refresh_fundamentals=False, force=False):
     as_of_date = datetime.date.today().isoformat()
     trade_log_entries = []  # collected as trades are computed; only written to disk if committed below
+
+    # ---- Weekly cadence gate (restored 2026-12-14) ----
+    # See module docstring, "Weekly cadence restored". The launcher
+    # invokes this every day; most invocations should no-op here.
+    last_run_date = _load_last_run_date(scenario)
+    if not force and last_run_date is not None:
+        days_since = (datetime.date.today() - last_run_date).days
+        if days_since < WEEKLY_CADENCE_DAYS:
+            print(f"Profile 3 ({scenario}): last committed cycle was {days_since} day(s) ago "
+                  f"({last_run_date.isoformat()}); weekly cadence requires {WEEKLY_CADENCE_DAYS} -- "
+                  "skipping this cycle. Pass --force to run anyway.")
+            return
 
     portfolio_state = load_portfolio(scenario)
     held = held_tickers(portfolio_state)
@@ -631,7 +742,7 @@ def run(scenario, force_refresh_fundamentals=False):
     for ticker in skipped_exits:
         print(f"  Skipping exit for {ticker}: no current price data")
 
-    if rebalance_event:
+    if ENABLE_TRIMMING and rebalance_event:
         trims, skipped_trims = compute_trims(
             held, target_tickers, weights, price_data, positions_by_ticker, portfolio_value,
         )
@@ -736,6 +847,7 @@ def run(scenario, force_refresh_fundamentals=False):
         log_daily_snapshot(portfolio_state, scenario, as_of=as_of_date, price_data=price_data)
         save_sleeve_state(updated_sleeve_state)
         save_regime_state(updated_regime_state)
+        _save_last_run_date(scenario, as_of_date)
         for entry in trade_log_entries:
             log_trade(scenario, entry["date"], entry["ticker"], entry["action"], entry["shares"],
                        entry["price"], entry["reason"], entry["shares_after"])
@@ -795,4 +907,4 @@ def run(scenario, force_refresh_fundamentals=False):
 
 if __name__ == "__main__":
     args = parse_args()
-    run(args.scenario, force_refresh_fundamentals=args.force_refresh_fundamentals)
+    run(args.scenario, force_refresh_fundamentals=args.force_refresh_fundamentals, force=args.force)

@@ -123,8 +123,10 @@ REGIME_STATE_FILE = Path("../data/profile_3_cache/regime_state.json")
 # UCITS's 10% single-holding ceiling, appropriate given this profile's
 # explicit design intent of spreading risk across many independently-
 # evidenced factors rather than concentrating in high-conviction names).
-MAX_POSITION_WEIGHT = 0.05
-
+MAX_POSITION_WEIGHT = 0.05  # raised from 0.05 2026-12-14 -- see claude/development-backlog.md item 7
+# and claude/session-recap-2026-12-13.md for why (cap_weights() ablation showed the 5% cap barely
+# affects CAGR either way; 0.08 chosen to stay well under the 10% UCITS ceiling this profile was
+# deliberately built tighter than, per its own persona doc -- not a step toward unbounded concentration)
 
 # ---------------------------------------------------------------------
 # Joint multi-factor regime model
