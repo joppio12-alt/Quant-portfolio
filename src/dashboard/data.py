@@ -2,14 +2,20 @@
 Data-loading layer for the dashboard. Pure read-only -- never calls
 save_portfolio, never fetches live prices, never touches anything a
 runner would touch. Reads exactly the same files the runners already
-produce: the portfolio_state JSON (core.portfolio) and the daily CSV
-log (core.daily_runner.log_daily_snapshot). No network access, so
+produce: the portfolio_state JSON (core.portfolio), the daily CSV log
+(core.daily_runner.log_daily_snapshot), and the trade-log CSV
+(core.trade_log.log_trade). No network access for any of that, so
 opening the dashboard is always fast regardless of whether a profile's
 last run took a while to re-pull price history.
 
-The one exception is fetch_live_prices(), used only by the scenario
-detail screen's own Refresh button -- everything else here stays
-read-only/offline.
+Two exceptions, both opt-in rather than automatic for the overview
+screen:
+- fetch_live_prices(), used only by the scenario detail screen's own
+  Refresh button.
+- get_company_names(), a disk-cached ticker -> full name lookup (see
+  its own docstring) -- unlike live prices, this IS safe to call
+  unconditionally on every detail-screen build, since a cache hit is
+  just disk I/O and a miss only ever happens once per ticker, ever.
 
 Requires Python 3.10+ (uses the `X | None` union syntax and `dict[...]`
 generics below).
@@ -17,15 +23,19 @@ generics below).
 
 import csv
 import datetime
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
 from core.portfolio import load_portfolio, position_count, STARTING_CASH
+from core.trade_log import load_trades as _load_trade_rows
 from dashboard.config import SCENARIOS
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 VAULT_DIR = PROJECT_ROOT / "TradingVault" / "Scenarios"
+
+COMPANY_NAMES_CACHE_FILE = DATA_DIR / "company_names_cache.json"
 
 
 @dataclass
@@ -164,6 +174,68 @@ def latest_close(prices_df) -> float | None:
     if prices_df is None or len(prices_df) == 0:
         return None
     return float(prices_df["Close"].iloc[-1])
+
+
+def _load_company_names_cache() -> dict:
+    if not COMPANY_NAMES_CACHE_FILE.exists():
+        return {}
+    try:
+        with open(COMPANY_NAMES_CACHE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_company_names_cache(cache: dict) -> None:
+    COMPANY_NAMES_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(COMPANY_NAMES_CACHE_FILE, "w") as f:
+        json.dump(cache, f, indent=2, sort_keys=True)
+
+
+def get_company_names(tickers: list) -> dict:
+    """Ticker -> full company name, e.g. "AAPL" -> "Apple Inc.". Company
+    names change essentially never, so unlike every other cache in this
+    codebase (fundamentals, prices) there's no staleness check at all --
+    a ticker is resolved once, ever, and reused forever after. Only a
+    cache MISS touches the network (yfinance); an all-cached call is
+    pure disk I/O, same speed as everything else in this module, which
+    is exactly why this is safe to call unconditionally when building
+    the detail screen rather than gating it behind the manual "Refresh
+    prices" button the way fetch_live_prices() is.
+
+    A ticker that can't be resolved (bad ticker, no 'longName'/
+    'shortName' in yfinance's .info) is cached as the ticker itself, so
+    a flaky fetch doesn't get silently retried on every single screen
+    build forever -- if yfinance later starts returning a real name for
+    it, delete that ticker's entry from company_names_cache.json (or
+    the whole file) to force a fresh lookup."""
+    cache = _load_company_names_cache()
+    missing = [t for t in tickers if t not in cache]
+    if missing:
+        import yfinance as yf
+        for ticker in missing:
+            try:
+                info = yf.Ticker(ticker).info
+                name = info.get("longName") or info.get("shortName") or ticker
+            except Exception:
+                name = ticker
+            cache[ticker] = name
+        _save_company_names_cache(cache)
+    return {t: cache[t] for t in tickers}
+
+
+def load_trade_history(scenario: str, limit: int | None = None) -> list:
+    """Logged trades for a scenario, NEWEST first (core.trade_log.
+    load_trades returns oldest-first, append-only order -- reversed
+    here since the detail screen wants recent activity at the top).
+    Returns [] if nothing's been logged yet for this scenario. Pass
+    `limit` to cap how many rows come back (the detail screen uses this
+    to avoid rendering an ever-growing table as trade history piles up
+    over months)."""
+    rows = list(reversed(_load_trade_rows(scenario)))
+    if limit is not None:
+        rows = rows[:limit]
+    return rows
 
 
 if __name__ == "__main__":
