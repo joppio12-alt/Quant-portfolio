@@ -24,6 +24,7 @@ generics below).
 import csv
 import datetime
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -171,9 +172,20 @@ def fetch_live_prices(tickers: list) -> dict:
 
 
 def latest_close(prices_df) -> float | None:
+    """Most recent available close, or None if there's no usable price
+    at all. Falls back to the last known valid (non-NaN) close rather
+    than returning a bare NaN float on a gap-fill miss -- the detail
+    screen's live-price refresh would otherwise just display "nan"
+    instead of a real (if slightly stale) number."""
     if prices_df is None or len(prices_df) == 0:
         return None
-    return float(prices_df["Close"].iloc[-1])
+    close = float(prices_df["Close"].iloc[-1])
+    if math.isnan(close):
+        valid = prices_df[prices_df["Close"].notna()]
+        if valid.empty:
+            return None
+        close = float(valid["Close"].iloc[-1])
+    return close
 
 
 def _load_company_names_cache() -> dict:

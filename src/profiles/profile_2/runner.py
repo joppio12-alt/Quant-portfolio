@@ -68,6 +68,7 @@ Fixed going forward only -- past committed state/logs are untouched.
 
 import argparse
 import datetime
+import math
 import anthropic
 
 from core.portfolio import (
@@ -105,7 +106,42 @@ def parse_args():
 
 
 def _current_price(price_data, ticker):
-    return price_data[ticker]["Close"].iloc[-1]
+    """Returns the most recent available closing price for `ticker`.
+    Falls back to the last known valid (non-NaN) close -- printing a
+    visible warning -- if the most recent row is missing data (e.g. a
+    gap-fill miss in the price cache). This matters more here than it
+    might look: unlike Profile 1's check_exit (a pure comparison, where
+    a stray NaN just silently fails to trigger), this function's result
+    is fed straight into SELL proceeds (which would corrupt cash to NaN
+    on commit) and into TRIM/ADD/BUY share sizing (int(nan) raises
+    ValueError). Raises only if NO valid close exists anywhere in the
+    ticker's available history -- a genuinely degenerate case (the
+    universe/price cache itself is broken for this ticker), not an
+    ordinary gap-fill miss.
+
+    Deliberately raises here rather than returning None the way
+    profile_3/runner.py's equivalent does -- every call site in THIS
+    file (building position context, SELL, TRIM, BUY, ADD) now catches
+    ValueError individually and skips just that one ticker's action for
+    the cycle, printing a warning, rather than silently proceeding with
+    a fabricated price. Net behavior matches profile_3's "skip
+    gracefully, don't crash the whole cycle" resilience -- the
+    raise/catch is just how that's wired here, since unlike profile_3's
+    callers (which already centrally guarded on `is None`), every call
+    site here previously used the return value directly with no guard
+    at all, so retrofitting a bare None return would have meant finding
+    and fixing every arithmetic use-point blind; a raise that's loud by
+    default and explicitly caught at each site is harder to miss."""
+    prices = price_data[ticker]
+    close = prices["Close"].iloc[-1]
+    if math.isnan(close):
+        valid = prices[prices["Close"].notna()]
+        if valid.empty:
+            raise ValueError(f"No valid (non-NaN) close price available for {ticker}")
+        close = valid["Close"].iloc[-1]
+        print(f"  Warning: {ticker}'s latest close is missing/NaN -- using its last known valid "
+              f"close ({close:.2f}) instead")
+    return float(close)
 
 
 def run(scenario):
@@ -155,7 +191,20 @@ def run(scenario):
         holding = None
         if ticker in held:
             position = positions_by_ticker[ticker]
-            current_price = _current_price(price_data, ticker)
+            try:
+                current_price = _current_price(price_data, ticker)
+            except ValueError as e:
+                # No valid close anywhere in this ticker's history -- can't
+                # build real position context (shares/entry are known, but
+                # current_price/unrealized_pct would be fabricated), and
+                # evaluating it with NO position context would make the
+                # model reason as if it doesn't hold the ticker at all,
+                # which is worse than just skipping it for today. Same
+                # "skip this one ticker, don't crash the whole cycle"
+                # resilience as daily_runner.py's check_open_positions and
+                # profile_3/runner.py's None-guarded callers.
+                print(f"  Skipping {ticker} entirely this cycle: {e}")
+                continue
             holding = {
                 "shares": position["shares"],
                 "entry_price": position["entry_price"],
@@ -174,7 +223,15 @@ def run(scenario):
         decision = decisions.get(ticker, {})
         if decision.get("decision") == "SELL" and decision.get("confidence") != "low":
             shares_before = positions_by_ticker[ticker]["shares"]
-            exit_price = _current_price(price_data, ticker)
+            try:
+                exit_price = _current_price(price_data, ticker)
+            except ValueError as e:
+                # Can't execute a sale without a real price -- skip for
+                # today (the position stays open, re-attempted next
+                # cycle) rather than crashing the whole run over one
+                # ticker's bad data.
+                print(f"  Skipping SELL for {ticker} this cycle: {e}")
+                continue
             track = _track_for(ticker)
             fee = commission_for(ticker, track) + fx_fee_for(track, shares_before * exit_price)
             print(f"\nSELL {ticker} ({decision['confidence']} confidence) @ {exit_price:.2f} (fee ~{fee:.2f})")
@@ -193,7 +250,11 @@ def run(scenario):
         decision = decisions.get(ticker, {})
         if decision.get("decision") == "TRIM" and decision.get("confidence") in TRIM_TARGET_FRACTION:
             position = positions_by_ticker[ticker]
-            price = _current_price(price_data, ticker)
+            try:
+                price = _current_price(price_data, ticker)
+            except ValueError as e:
+                print(f"  Skipping TRIM for {ticker} this cycle: {e}")
+                continue
             current_shares = position["shares"]
             fraction = TRIM_TARGET_FRACTION[decision["confidence"]]
             target_shares = int(current_shares * fraction)
@@ -216,15 +277,22 @@ def run(scenario):
     portfolio_value = portfolio_state["cash"] + current_value(portfolio_state, price_data)
     max_position_value = portfolio_value * MAX_POSITION_PCT
 
-    buy_only = [
-        {"ticker": t, "kind": "buy", "confidence": decisions[t]["confidence"],
-         "weight": CONFIDENCE_WEIGHTS[decisions[t]["confidence"]],
-         "price": _current_price(price_data, t), "cap": max_position_value}
-        for t in evaluation_set
-        if t not in held
-        and decisions.get(t, {}).get("decision") == "BUY"
-        and CONFIDENCE_WEIGHTS.get(decisions[t]["confidence"], 0) > 0
-    ]
+    buy_only = []
+    for t in evaluation_set:
+        if (t in held or decisions.get(t, {}).get("decision") != "BUY"
+                or CONFIDENCE_WEIGHTS.get(decisions[t]["confidence"], 0) <= 0):
+            continue
+        try:
+            price = _current_price(price_data, t)
+        except ValueError as e:
+            # Converted from a list comprehension to a loop specifically so
+            # one ticker's missing price can be skipped without losing every
+            # other BUY candidate that cycle.
+            print(f"  Skipping BUY candidate {t} this cycle: {e}")
+            continue
+        buy_only.append({"ticker": t, "kind": "buy", "confidence": decisions[t]["confidence"],
+                          "weight": CONFIDENCE_WEIGHTS[decisions[t]["confidence"]],
+                          "price": price, "cap": max_position_value})
     # Position-count cap only limits NEW positions -- adding to an existing
     # one never opens a new slot, so it must never be gated by this.
     available_slots = MAX_POSITIONS - position_count(portfolio_state)
@@ -235,7 +303,11 @@ def run(scenario):
         d = decisions.get(t, {})
         if d.get("decision") == "ADD" and CONFIDENCE_WEIGHTS.get(d.get("confidence"), 0) > 0:
             position = positions_by_ticker[t]
-            price = _current_price(price_data, t)
+            try:
+                price = _current_price(price_data, t)
+            except ValueError as e:
+                print(f"  Skipping ADD for {t} this cycle: {e}")
+                continue
             current_position_value = position["shares"] * price
             remaining_room = max(0.0, max_position_value - current_position_value)
             add_only.append({

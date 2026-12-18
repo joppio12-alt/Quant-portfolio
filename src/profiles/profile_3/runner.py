@@ -184,6 +184,7 @@ state/regime-state/log_daily_snapshot/the vault note.
 import argparse
 import datetime
 import json
+import math
 import pickle
 from pathlib import Path
 
@@ -425,10 +426,31 @@ def _blended_market_returns(benchmarks: dict) -> pd.Series:
 
 
 def _current_price(price_data, ticker):
+    """Returns the most recent available closing price for `ticker`, or
+    None if there's no price data for it at all. Falls back to the last
+    known valid (non-NaN) close -- printing a visible warning -- when
+    the most recent row is missing data (e.g. a gap-fill miss in the
+    price cache). This matters centrally here: every caller below
+    (compute_exits, compute_new_buy_candidates, compute_trims,
+    compute_topup_candidates) only guards against `price is None`, which
+    does NOT catch a NaN float (NaN is not None) -- without this guard,
+    a NaN close would have silently ridden through compute_exits into
+    remove_position (corrupting cash to NaN on commit) or crashed the
+    other three outright (int(nan) raises ValueError). Fixing it once
+    here, rather than in each caller, is deliberate: every caller
+    already funnels through this one function."""
     df = price_data.get(ticker)
     if df is None or len(df) == 0:
         return None
-    return float(df["Close"].iloc[-1])
+    close = float(df["Close"].iloc[-1])
+    if math.isnan(close):
+        valid = df[df["Close"].notna()]
+        if valid.empty:
+            return None
+        close = float(valid["Close"].iloc[-1])
+        print(f"  Warning: {ticker}'s latest close is missing/NaN -- using its last known valid "
+              f"close ({close:.2f}) instead")
+    return close
 
 
 # ---------------------------------------------------------------------------

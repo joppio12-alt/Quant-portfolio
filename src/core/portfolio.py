@@ -46,6 +46,7 @@ Valuation:
 """
 
 import json
+import math
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -100,19 +101,23 @@ def current_value(state: dict, price_data: dict = None) -> float:
     as fetched by core/price_cache.py) and sums the result -- the
     portfolio's actual current market value, as opposed to
     total_invested()'s cost basis. A position whose ticker is missing
-    from price_data (or has no rows) falls back to its own cost basis
-    rather than crashing or silently dropping it from the total. With
-    price_data=None (no live prices available this call), falls back
-    entirely to cost basis -- equivalent to total_invested()."""
+    from price_data, has no rows, or whose most recent Close is NaN
+    (a real gap-fill miss, not just a missing ticker) falls back to its
+    own cost basis rather than crashing or silently dropping it from
+    the total. With price_data=None (no live prices available this
+    call), falls back entirely to cost basis -- equivalent to
+    total_invested()."""
     if price_data is None:
         return total_invested(state)
     total = 0.0
     for p in state["positions"]:
         prices = price_data.get(p["ticker"])
+        close = None
         if prices is not None and len(prices) > 0:
-            total += p["shares"] * float(prices["Close"].iloc[-1])
-        else:
-            total += p["cost"]
+            last_close = float(prices["Close"].iloc[-1])
+            if not math.isnan(last_close):
+                close = last_close
+        total += p["shares"] * close if close is not None else p["cost"]
     return total
 
 

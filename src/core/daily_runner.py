@@ -2,6 +2,7 @@ import importlib
 import argparse
 import csv
 import json
+import math
 import time
 import datetime
 from core.vault_log import write_vault_log
@@ -109,6 +110,15 @@ def check_open_positions(portfolio_state: dict, price_data: dict, check_exit) ->
             continue
         df = add_indicators(prices)
         today_row = df.iloc[-1]
+        if math.isnan(today_row["Close"]):
+            valid = df[df["Close"].notna()]
+            if valid.empty:
+                print(f"  Skipping exit check for {ticker}: no valid (non-NaN) close price available")
+                continue
+            today_row = valid.iloc[-1]
+            print(f"  Warning: {ticker}'s latest close is missing/NaN -- falling back to its last "
+                  f"known valid close ({today_row['Close']:.2f}, from {today_row.name}) for today's "
+                  f"exit check instead of silently skipping it")
         result = check_exit(position, today_row)
         position["highest_close"] = result["highest_close"]
         if result["exit"]:

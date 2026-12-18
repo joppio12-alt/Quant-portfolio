@@ -21,6 +21,7 @@ mark-to-market total value, not just cost basis.
 """
 
 import datetime
+import math
 from pathlib import Path
 
 from core.portfolio import total_invested, position_count, current_value, unrealized_pnl
@@ -69,8 +70,12 @@ def _format_snapshot(portfolio_state: dict, price_data: dict = None) -> str:
             lines.append("|---|---|---|---|---|---|---|---|---|")
             for p in positions:
                 prices = price_data.get(p["ticker"])
+                current_price = None
                 if prices is not None and len(prices) > 0:
-                    current_price = float(prices["Close"].iloc[-1])
+                    last_close = float(prices["Close"].iloc[-1])
+                    if not math.isnan(last_close):
+                        current_price = last_close
+                if current_price is not None:
                     pos_value = p["shares"] * current_price
                     pos_pnl = pos_value - p["cost"]
                     pos_pnl_pct = (pos_pnl / p["cost"] * 100) if p["cost"] > 0 else 0.0

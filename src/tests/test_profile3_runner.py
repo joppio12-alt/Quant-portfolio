@@ -355,7 +355,12 @@ def test_compute_topup_candidates_sorted_by_weight_descending():
 def test_compute_topup_candidates_skips_cost_ineffective_topup():
     held = {"AAA"}
     target_tickers = {"AAA"}
-    weights = pd.Series({"AAA": 0.102})  # target ~10 shares @ 10, current 9 -> add 1 share = 10 EUR
+    # target 13 shares @ 10, current 9 -> add 4 shares = 40 EUR (< MIN_TRADE_VALUE=50,
+    # so the cost filter should reject it). Weight is also chosen so the drift
+    # (target vs. current weight, ~30.8%) clears REBALANCE_BAND_PCT (25%) on its
+    # own -- otherwise the drift-band gate skips the candidate first and this
+    # test never actually reaches the cost-filter path it's meant to check.
+    weights = pd.Series({"AAA": 0.13})
     positions_by_ticker = {"AAA": {"ticker": "AAA", "shares": 9, "entry_price": 10.0}}
     price_data = {"AAA": pd.DataFrame({"Close": [10.0]})}
 
