@@ -74,6 +74,27 @@ def test_ratio_absent_from_body_is_unconfident_not_a_crash():
     assert "no recognized" in result["note"]
 
 
+def test_ratio_possessive_apostrophe_s_form_matches():
+    # Real Illumina/GRAIL spin-off COMPLETION 8-K (2024-06-24, fetched
+    # off EDGAR) -- a different filing for a deal already confirmed
+    # confident (1/6) from its own 2024-06-03 announcement filing, but
+    # phrased with a possessive "'s" (HTML entity &#8217;s, exactly as
+    # _strip_html leaves it, not decoded) directly against "common
+    # stock" instead of "<Name> common stock". This previously failed
+    # to match at all -- the un-possessed pattern can't bridge the
+    # entity's '#'/digits characters -- silently losing an
+    # already-known-correct ratio on a second, independent filing.
+    text = (
+        "The distribution was made in the amount of one share of GRAIL&#8217;s common stock for every six "
+        "shares of the Company&#8217;s common stock (the &#8220;Distribution&#8221;) owned by the Company&#8217;s "
+        "stockholders."
+    )
+    result = spinoff_feed.extract_ratio(text)
+    assert result["confident"] is True
+    assert abs(result["shares_received_per_held"] - (1 / 6)) < 1e-6
+    assert "GRAIL" in result["spinco_name_raw"]
+
+
 def test_ratio_ambiguous_when_two_different_ratios_found():
     text = (
         "holders will receive one share of SpinCo common stock for every three shares of "
@@ -152,6 +173,31 @@ def test_dates_ambiguous_when_two_different_dates_near_phrase():
     result = spinoff_feed.extract_spinoff_dates(text)
     assert result["confident_record_date"] is False
     assert "ambiguous" in result["date_note"]
+
+
+def test_dates_real_honeywell_defined_term_tags_resolve_adjacent_dates():
+    # Modeled on the REAL Honeywell Aerospace 8-K, fetched and read
+    # directly off EDGAR (not the earlier hand-built "Honeywell style"
+    # fixture above, which used a looser phrasing that doesn't actually
+    # occur in the real filing for the record date). HTML-entity curly
+    # quotes included deliberately, since fetch_filing_text's _strip_html
+    # does not decode them -- this is literally what the extraction
+    # functions see in production. Before _dates_with_defined_term_label
+    # was added, this exact shape made BOTH dates ambiguous: the two
+    # sentences sit well within DATE_PROXIMITY_WINDOW of each other, so
+    # the old proximity-only search found two candidate dates near each
+    # phrase instead of resolving each via its own tag.
+    text = (
+        "they held as of the close of business on June 15, 2026 (the &#8220; Record Date &#8221;). "
+        "The Distribution will be effective as of 12:01 a.m. (New York City time) on June 29, 2026 "
+        "(the &#8220; Distribution Date &#8221;)."
+    )
+    result = spinoff_feed.extract_spinoff_dates(text)
+    assert result["confident_record_date"] is True
+    assert result["record_date"] == "2026-06-15"
+    assert result["confident_distribution_date"] is True
+    assert result["distribution_date"] == "2026-06-29"
+    assert result["date_note"] == ""
 
 
 def test_dates_one_field_ambiguous_does_not_block_the_other():

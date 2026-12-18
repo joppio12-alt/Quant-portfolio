@@ -24,12 +24,15 @@ Two checks, run separately since they're very different in cost:
   false positives (WAB, WM) that hand-written fixtures alone never
   would have. Not run by default -- pass --full to include it.
 
-No LLM-assisted fallback exists in spinoff_feed.py yet (see that
-module's own docstring) -- this script's job is partly to answer whether
-one is actually needed: if regex-only coverage on the real universe is
-reasonably high, building an LLM fallback here may not be worth the
-added complexity/cost; if it's as thin as the merger module's was
-(~11%), the same case for adding one applies here too.
+LLM-assisted fallback (see spinoff_feed.py's own "LLM-assisted
+extraction fallback" section) is ON by default here, same as the
+merger module's own script -- pass --no-llm to measure regex-only
+coverage in isolation (e.g. to re-check the base rate after a regex
+fix, the way this script was used on 2026-12-18 to confirm the
+possessive-apostrophe fix before deciding the LLM fallback was worth
+building at all). --max-llm-calls raises the per-scan safety cap
+(default 50, same as spinoff_feed.scan_universe_for_new_spinoffs'
+own default) for a deliberate full-coverage backfill run.
 
 Every line printed is ALSO written to a file (default
 data/profile_4_cache/spinoff_feed_test_output.txt, relative to the repo
@@ -55,6 +58,8 @@ Run from src/:
     python -m tests.test_spinoff_feed_scan --full                  # smoke test + full universe scan
     python -m tests.test_spinoff_feed_scan --full --sample-pct 10   # same, but only ~10% of universe (cheap dry run)
     python -m tests.test_spinoff_feed_scan --full --backfill        # same, but PERSISTS state afterward
+    python -m tests.test_spinoff_feed_scan --full --no-llm           # regex-only, no LLM fallback spend
+    python -m tests.test_spinoff_feed_scan --full --backfill --max-llm-calls 500  # full LLM coverage
 """
 
 import argparse
@@ -66,6 +71,8 @@ from profiles.profile_4.spinoff_feed import (
     load_cik_mapping, scan_universe_for_new_spinoffs, run_historical_backfill_scan,
     _is_us_listed,
 )
+
+DEFAULT_MAX_LLM_CALLS = 50  # matches spinoff_feed.scan_universe_for_new_spinoffs' own default
 
 OUTPUT_FILE = Path("../data/profile_4_cache/spinoff_feed_test_output.txt")
 SAMPLE_SEED = 20261218  # fixed seed for --sample-pct, independent of the merger module's own
@@ -105,7 +112,8 @@ def smoke_test(out: _Tee, mapping: dict) -> None:
 
 
 def full_universe_scan(out: _Tee, mapping: dict, sample_pct: float = None,
-                        backfill: bool = False) -> None:
+                        backfill: bool = False, use_llm_fallback: bool = True,
+                        max_llm_calls: int = DEFAULT_MAX_LLM_CALLS) -> None:
     universe = load_latest_universe()
     # sorted(), not list(set(...)) -- same hash-randomization reproducibility
     # fix the merger module's script needed (see its own docstring for the
@@ -124,18 +132,26 @@ def full_universe_scan(out: _Tee, mapping: dict, sample_pct: float = None,
                   f"full {len(all_tickers)}-ticker universe -- counts below scale down "
                   f"roughly proportionally, they are not directly comparable to a full-scan run")
 
+    if not use_llm_fallback:
+        out.write("[full scan] --no-llm passed: regex-only, no LLM extraction calls will be made.")
+
     if backfill:
         out.write("[full scan] --backfill passed: this run's resulting state WILL BE SAVED "
                    "to data/profile_4_cache/spinoff_state.json via run_historical_backfill_"
                    "scan() -- future scans using load_spinoff_state() (the normal incremental "
                    "path, once the runner wiring exists) will only see filings newer than what "
                    "this run saw.")
-        spinoffs = run_historical_backfill_scan(us_tickers, cik_mapping=mapping)
+        spinoffs = run_historical_backfill_scan(us_tickers, cik_mapping=mapping,
+                                                 use_llm_fallback=use_llm_fallback,
+                                                 max_llm_calls=max_llm_calls)
     else:
-        spinoffs, _ = scan_universe_for_new_spinoffs(us_tickers, cik_mapping=mapping, state={})
+        spinoffs, _ = scan_universe_for_new_spinoffs(us_tickers, cik_mapping=mapping, state={},
+                                                      use_llm_fallback=use_llm_fallback,
+                                                      max_llm_calls=max_llm_calls)
 
     confident_ratio = [s for s in spinoffs if s["confident"]]
     unconfident_ratio = [s for s in spinoffs if not s["confident"]]
+    llm_assisted = [s for s in spinoffs if s.get("terms_source") == "llm_assisted"]
     confident_record_date = [s for s in spinoffs if s["confident_record_date"]]
     confident_distribution_date = [s for s in spinoffs if s["confident_distribution_date"]]
     fully_confident = [s for s in spinoffs
@@ -144,6 +160,10 @@ def full_universe_scan(out: _Tee, mapping: dict, sample_pct: float = None,
     out.write(f"\n[full scan] {len(spinoffs)} total spin-off-related 8-K(s) found: "
               f"{len(confident_ratio)} with a confident distribution ratio, "
               f"{len(unconfident_ratio)} unparsed/ambiguous ratio")
+    if use_llm_fallback:
+        out.write(f"[full scan] of those {len(confident_ratio)} confident ratios, "
+                  f"{len(llm_assisted)} came from the LLM-assisted fallback "
+                  f"(the rest were regex-confirmed)")
     out.write(f"[full scan] record date: {len(confident_record_date)} confidently extracted, "
               f"{len(spinoffs) - len(confident_record_date)} not found/ambiguous near the phrase "
               f"(no fallback default exists yet for this field, unlike the merger module's "
@@ -180,6 +200,15 @@ def main() -> None:
                               "finds as 'already seen'. Safe to combine with --sample-pct for a "
                               "chunked backfill, but note that only the sampled tickers' state "
                               "gets saved in that case. No effect without --full.")
+    parser.add_argument("--no-llm", action="store_true",
+                         help="Disable the LLM-assisted extraction fallback -- regex-only, "
+                              "for measuring the free-extraction base rate in isolation. "
+                              "No effect without --full.")
+    parser.add_argument("--max-llm-calls", type=int, default=DEFAULT_MAX_LLM_CALLS,
+                         help=f"Hard cap on LLM extraction calls for the whole scan "
+                              f"(default {DEFAULT_MAX_LLM_CALLS}). Raise this for a deliberate "
+                              f"full-coverage backfill -- a cap reached mid-scan prints a "
+                              f"warning. No effect without --full or with --no-llm.")
     parser.add_argument("--output", default=str(OUTPUT_FILE),
                          help=f"Where to save a copy of everything printed (default: {OUTPUT_FILE}).")
     args = parser.parse_args()
@@ -193,7 +222,8 @@ def main() -> None:
 
     smoke_test(out, mapping)
     if args.full:
-        full_universe_scan(out, mapping, sample_pct=args.sample_pct, backfill=args.backfill)
+        full_universe_scan(out, mapping, sample_pct=args.sample_pct, backfill=args.backfill,
+                            use_llm_fallback=not args.no_llm, max_llm_calls=args.max_llm_calls)
 
     output_path = Path(args.output)
     out.save(output_path)
